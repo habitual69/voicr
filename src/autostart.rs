@@ -123,7 +123,9 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(path.to_string_lossy().ends_with("autostart/voicr.desktop"));
         #[cfg(target_os = "macos")]
-        assert!(path.to_string_lossy().ends_with("LaunchAgents/com.voicr.daemon.plist"));
+        assert!(path
+            .to_string_lossy()
+            .ends_with("LaunchAgents/com.voicr.daemon.plist"));
         #[cfg(target_os = "windows")]
         assert!(path.to_string_lossy().ends_with("Startup\\voicr.cmd"));
     }

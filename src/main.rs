@@ -50,6 +50,7 @@ async fn main() -> Result<()> {
             no_vad,
             auto_stop,
         }) => cmd_transcribe(config, file, output, duration, no_vad, auto_stop).await,
+        Some(Commands::Lid { file }) => cmd_lid(config, file),
         Some(Commands::Send {
             command,
             socket,
@@ -57,7 +58,7 @@ async fn main() -> Result<()> {
         }) => cmd_send(&command, socket, wait).await,
         Some(Commands::Model(model_cmd)) => cmd_model(config, model_cmd).await,
         Some(Commands::Config(config_cmd)) => cmd_config(config, config_cmd),
-        Some(Commands::History(history_cmd)) => cmd_history(config, history_cmd).await,
+        Some(Commands::History(history_cmd)) => cmd_history(config, history_cmd),
         Some(Commands::Devices) => cmd_devices(),
         Some(Commands::Hotkey { combo, no_paste }) => cmd_hotkey(config, combo, no_paste).await,
         Some(Commands::Setup) => cmd_setup(config).await,
@@ -337,9 +338,7 @@ fn is_process_running_windows(pid: u32) -> bool {
         .stderr(std::process::Stdio::null())
         .output()
         .ok();
-    output.map_or(false, |o| {
-        String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())
-    })
+    output.is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
 }
 
 // ── One-shot transcription ────────────────────────────────────────────────────
@@ -354,8 +353,9 @@ async fn cmd_transcribe(
 ) -> Result<()> {
     let model_manager = Arc::new(build_model_manager(config.clone(), false)?);
 
-    // Ensure VAD model
-    let vad_path = if !no_vad {
+    // Ensure VAD model. `--auto-stop` needs VAD even when the user passed
+    // `--no-vad`, so force the model in that case.
+    let vad_path = if !no_vad || auto_stop {
         match model_manager.ensure_vad_model().await {
             Ok(p) => Some(p),
             Err(e) => {
@@ -369,6 +369,10 @@ async fn cmd_transcribe(
     } else {
         None
     };
+
+    if auto_stop && vad_path.is_none() {
+        eprintln!("Warning: --auto-stop requires the VAD model; silence will not stop recording.");
+    }
 
     let audio = if let Some(wav_path) = file {
         // Read from WAV file
@@ -409,13 +413,13 @@ async fn cmd_transcribe(
 
     tm.ensure_model_loaded()?;
 
-    let text = tm.transcribe(audio.clone())?;
+    let text = tm.transcribe(audio)?;
 
     // Write output
     let result = if config.lock().unwrap().output.append_newline {
         format!("{}\n", text)
     } else {
-        text.clone()
+        text
     };
 
     match output {
@@ -426,28 +430,6 @@ async fn cmd_transcribe(
         None => print!("{}", result),
     }
 
-    // Save to history if enabled
-    let (history_enabled, history_limit, retention) = {
-        let cfg = config.lock().unwrap();
-        (
-            cfg.history.enabled,
-            cfg.history.limit,
-            cfg.history.retention.clone(),
-        )
-    };
-
-    if history_enabled {
-        let history_manager = managers::history::HistoryManager::new(
-            paths::recordings_dir()?,
-            paths::history_db_path()?,
-            history_limit,
-            retention,
-        )?;
-        history_manager
-            .save_transcription(audio, text, None, None)
-            .await?;
-    }
-
     Ok(())
 }
 
@@ -455,11 +437,11 @@ fn record_from_microphone(
     config: &Arc<Mutex<Config>>,
     vad_path: Option<&std::path::Path>,
     duration: u64,
-    _auto_stop: bool,
+    auto_stop: bool,
 ) -> Result<Vec<f32>> {
     use audio_toolkit::{vad::SmoothedVad, AudioRecorder, SileroVad};
 
-    let (vad_enabled, vad_threshold, vad_hangover, vad_prefill, device_name) = {
+    let (vad_enabled, vad_threshold, vad_hangover, vad_prefill, device_name, max_duration_secs) = {
         let cfg = config.lock().unwrap();
         (
             cfg.audio.vad_enabled,
@@ -467,21 +449,43 @@ fn record_from_microphone(
             cfg.audio.vad_hangover_frames,
             cfg.audio.vad_prefill_frames,
             cfg.audio.device.clone(),
+            cfg.audio.max_duration_secs,
         )
     };
 
-    let max_secs = if duration > 0 { duration } else { 300 }; // 5 min hard cap
+    let max_secs = if duration > 0 {
+        duration
+    } else if max_duration_secs > 0 {
+        max_duration_secs
+    } else {
+        300 // 5 min safety cap when nothing else bounds the recording
+    };
 
     let device = device_name.as_deref().and_then(find_device_by_name);
 
     let mut rec = AudioRecorder::new().map_err(|e| anyhow::anyhow!("{}", e))?;
 
-    if vad_enabled {
-        if let Some(path) = vad_path {
-            if path.exists() {
-                if let Ok(silero) = SileroVad::new(path, vad_threshold) {
+    // `--auto-stop` depends on the VAD's speech-end signal, so attach it even
+    // when VAD filtering is disabled in the config.
+    if vad_enabled || auto_stop {
+        match vad_path {
+            Some(path) if path.exists() => match SileroVad::new(path, vad_threshold) {
+                Ok(silero) => {
                     let smoothed = SmoothedVad::new(Box::new(silero), vad_prefill, vad_hangover, 2);
                     rec = rec.with_vad(Box::new(smoothed));
+                }
+                Err(e) => {
+                    if auto_stop {
+                        eprintln!(
+                            "Warning: could not initialize VAD ({}); --auto-stop disabled.",
+                            e
+                        );
+                    }
+                }
+            },
+            _ => {
+                if auto_stop {
+                    eprintln!("Warning: VAD model unavailable; --auto-stop disabled.");
                 }
             }
         }
@@ -492,7 +496,7 @@ fn record_from_microphone(
 
     eprintln!("Recording... (press Ctrl+C to stop)");
 
-    // Wait for duration or Ctrl+C
+    // Wait for duration, silence (auto-stop), or Ctrl+C
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done_clone = done.clone();
 
@@ -504,6 +508,10 @@ fn record_from_microphone(
     let start = std::time::Instant::now();
     loop {
         if done.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        if auto_stop && rec.speech_ended() {
+            eprintln!("Silence detected — stopping.");
             break;
         }
         if start.elapsed().as_secs() >= max_secs {
@@ -682,7 +690,7 @@ async fn cmd_send(command: &str, socket: Option<String>, wait: bool) -> Result<(
             }
         }
 
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -872,7 +880,7 @@ fn cmd_config(config: Arc<Mutex<Config>>, cmd: ConfigCommands) -> Result<()> {
 
 // ── History commands ──────────────────────────────────────────────────────────
 
-async fn cmd_history(config: Arc<Mutex<Config>>, cmd: HistoryCommands) -> Result<()> {
+fn cmd_history(config: Arc<Mutex<Config>>, cmd: HistoryCommands) -> Result<()> {
     let (history_limit, retention) = {
         let cfg = config.lock().unwrap();
         (cfg.history.limit, cfg.history.retention.clone())
@@ -887,7 +895,7 @@ async fn cmd_history(config: Arc<Mutex<Config>>, cmd: HistoryCommands) -> Result
 
     match cmd {
         HistoryCommands::List { limit } => {
-            let entries = history.get_history_entries().await?;
+            let entries = history.get_history_entries()?;
             let shown = entries.iter().take(limit);
 
             println!("{:<6} {:<8} {:<32} Transcription", "ID", "Saved", "Date");
@@ -918,7 +926,7 @@ async fn cmd_history(config: Arc<Mutex<Config>>, cmd: HistoryCommands) -> Result
             }
         }
 
-        HistoryCommands::Get { id } => match history.get_entry_by_id(id).await? {
+        HistoryCommands::Get { id } => match history.get_entry_by_id(id)? {
             Some(entry) => {
                 println!("ID:          {}", entry.id);
                 println!("Date:        {}", entry.title);
@@ -939,17 +947,17 @@ async fn cmd_history(config: Arc<Mutex<Config>>, cmd: HistoryCommands) -> Result
         },
 
         HistoryCommands::Delete { id } => {
-            history.delete_entry(id).await?;
+            history.delete_entry(id)?;
             println!("✓ Deleted entry {}", id);
         }
 
         HistoryCommands::Save { id } => {
-            history.toggle_saved_status(id).await?;
+            history.toggle_saved_status(id)?;
             println!("✓ Toggled saved status for entry {}", id);
         }
 
         HistoryCommands::Export { output } => {
-            let entries = history.get_history_entries().await?;
+            let entries = history.get_history_entries()?;
             let json = serde_json::to_string_pretty(&entries)?;
             match output {
                 Some(path) => {
@@ -1018,6 +1026,42 @@ async fn cmd_hotkey(
     // VAD not needed in push-to-talk mode — hotkey controls recording boundaries
     tokio::task::spawn_blocking(move || hotkey::run_hotkey(config, model_manager, combo, no_paste))
         .await?
+}
+
+/// Detect the spoken language in a WAV file with the VoxLingua107 detector.
+fn cmd_lid(config: Arc<Mutex<Config>>, file: String) -> Result<()> {
+    let model_manager = Arc::new(build_model_manager(config, false)?);
+    let info = model_manager
+        .get_lid_model()
+        .ok_or_else(|| anyhow::anyhow!("Language detector model is not registered"))?;
+
+    if !info.is_downloaded {
+        anyhow::bail!(
+            "Language detector not downloaded. Download it from the Web UI \
+             (Transcription → Auto language detection) and try again."
+        );
+    }
+
+    let audio = read_wav_file(&file)?;
+    if audio.is_empty() {
+        anyhow::bail!("No audio in {}", file);
+    }
+
+    let dir = model_manager.get_model_path(managers::model::LID_MODEL_ID)?;
+    let mut engine = managers::language_id::LanguageIdEngine::new();
+    engine.load_model(&dir)?;
+
+    let scores = engine.detect(&audio)?;
+    if scores.is_empty() {
+        anyhow::bail!("Language detector returned no scores");
+    }
+
+    println!("{:<6} {:>7}", "code", "confidence");
+    for (code, probability) in scores.iter().take(5) {
+        println!("{:<6} {:>6.1}%", code, probability * 100.0);
+    }
+
+    Ok(())
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

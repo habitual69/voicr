@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::managers::{model::ModelManager, transcription::TranscriptionManager};
 use anyhow::Result;
 use log::warn;
-use rdev::{listen, Event, EventType, Key};
+use rdev::{grab, Event, EventType, Key};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
@@ -181,17 +181,30 @@ fn trigger_str_to_evdev(s: &str) -> Option<evdev::Key> {
 
 // ── evdev global hotkey listener (Linux) ─────────────────────────────────────
 
-/// Hold-to-talk signal: `true` = key pressed (start), `false` = key released (stop).
-pub type HotkeySignal = bool;
+/// Hold-to-talk signal: `start = true` on key press, `false` on release.
+/// `model` carries a per-language profile's model id (None for the main combo).
+#[derive(Clone, Debug)]
+pub struct HotkeySignal {
+    pub start: bool,
+    pub model: Option<String>,
+}
 
 /// Public wrapper for daemon use.
 #[cfg(target_os = "linux")]
-pub fn spawn_evdev_listener_pub(hotkey: &ParsedHotkey, tx: mpsc::Sender<HotkeySignal>) -> bool {
-    spawn_evdev_listener(hotkey, tx)
+pub fn spawn_evdev_listener_pub(
+    hotkey: &ParsedHotkey,
+    tx: mpsc::Sender<HotkeySignal>,
+    model: Option<String>,
+) -> bool {
+    spawn_evdev_listener(hotkey, tx, model)
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_evdev_listener(hotkey: &ParsedHotkey, tx: mpsc::Sender<HotkeySignal>) -> bool {
+fn spawn_evdev_listener(
+    hotkey: &ParsedHotkey,
+    tx: mpsc::Sender<HotkeySignal>,
+    model: Option<String>,
+) -> bool {
     use evdev::{InputEventKind, Key as EK};
 
     let evdev_trigger = match trigger_str_to_evdev(&hotkey.trigger_str) {
@@ -240,6 +253,7 @@ fn spawn_evdev_listener(hotkey: &ParsedHotkey, tx: mpsc::Sender<HotkeySignal>) -
     for mut device in keyboards {
         let tx2 = tx.clone();
         let hk2 = hk.clone();
+        let model2 = model.clone();
         let trigger2 = evdev_trigger;
         let (c, a, s, m) = (ctrl.clone(), alt.clone(), shift.clone(), meta.clone());
         let active = combo_active.clone();
@@ -298,13 +312,19 @@ fn spawn_evdev_listener(hotkey: &ParsedHotkey, tx: mpsc::Sender<HotkeySignal>) -
                                 && (!hk2.need_shift || s.load(Ordering::Relaxed))
                                 && (!hk2.need_meta || m.load(Ordering::Relaxed));
                             if ok && !active.swap(true, Ordering::Relaxed) {
-                                let _ = tx2.send(true); // start recording
+                                let _ = tx2.send(HotkeySignal {
+                                    start: true,
+                                    model: model2.clone(),
+                                }); // start recording
                             }
                         }
 
                         // Trigger key released → stop
                         if release && key == trigger2 && active.swap(false, Ordering::Relaxed) {
-                            let _ = tx2.send(false); // stop recording
+                            let _ = tx2.send(HotkeySignal {
+                                start: false,
+                                model: model2.clone(),
+                            }); // stop recording
                         }
                     }
                 }
@@ -695,6 +715,30 @@ fn paste_windows(text: &str) -> Result<()> {
 
 // ── Main hotkey runner ────────────────────────────────────────────────────────
 
+fn open_recorder(config: &Arc<Mutex<Config>>) -> Option<AudioRecorder> {
+    let device_name = config.lock().unwrap().audio.device.clone();
+    let device = device_name.as_deref().and_then(|n| {
+        crate::audio_toolkit::list_input_devices()
+            .ok()?
+            .into_iter()
+            .find(|d| d.name == n)
+            .map(|d| d.device)
+    });
+
+    let mut rec = match AudioRecorder::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[error] {}", e);
+            return None;
+        }
+    };
+    if let Err(e) = rec.open(device) {
+        eprintln!("[error] microphone: {}", e);
+        return None;
+    }
+    Some(rec)
+}
+
 pub fn run_hotkey(
     config: Arc<Mutex<Config>>,
     model_manager: Arc<ModelManager>,
@@ -706,25 +750,68 @@ pub fn run_hotkey(
     let hotkey = parse_combo(&combo_str)?;
     let ds = detect_display_server();
 
-    // ── Channel: true = key pressed (start), false = key released (stop) ─────
+    // ── Build every binding first: main combo, then language profiles ────────
+    // Deduplicate: two listeners for the same combo would start twice.
+    let mut bindings: Vec<HotkeyBinding> = vec![HotkeyBinding {
+        hotkey,
+        model: None,
+    }];
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(combo_str.trim().to_lowercase().replace(' ', ""));
+
+    let profiles = config.lock().unwrap().hotkey.profiles.clone();
+    for profile in &profiles {
+        if profile.combo.trim().is_empty() || profile.model.trim().is_empty() {
+            continue;
+        }
+        let Ok(profile_hotkey) = parse_combo(&profile.combo) else {
+            warn!("Invalid profile hotkey '{}', skipping", profile.combo);
+            continue;
+        };
+        let combo_key = profile.combo.trim().to_lowercase().replace(' ', "");
+        if !seen.insert(combo_key) {
+            warn!(
+                "Profile hotkey '{}' duplicates another binding — ignored",
+                profile.combo
+            );
+            continue;
+        }
+        bindings.push(HotkeyBinding {
+            hotkey: profile_hotkey,
+            model: Some(profile.model.clone()),
+        });
+        eprintln!(" Profile: hold [{}] → {}", profile.combo, profile.model);
+    }
+
+    // ── Channel: start/stop signals, optionally tagged with a model profile ──
     let (tx, rx) = mpsc::channel::<HotkeySignal>();
 
     // ── Source 1: evdev (Linux — works on Wayland + X11, needs input group) ──
     #[cfg(target_os = "linux")]
-    let mut global_hotkey_ok = { spawn_evdev_listener(&hotkey, tx.clone()) };
+    let mut global_hotkey_ok = {
+        let mut ok = false;
+        let mut failed = Vec::new();
+        for binding in &bindings {
+            if spawn_evdev_listener(&binding.hotkey, tx.clone(), binding.model.clone()) {
+                ok = true;
+            } else {
+                failed.push(binding.clone());
+            }
+        }
+        if !failed.is_empty() && ds == DisplayServer::X11 {
+            spawn_rdev_listeners(failed, tx.clone());
+            ok = true;
+        }
+        ok
+    };
 
     // ── Source 2: rdev (macOS / Windows / Linux X11 fallback) ────────────────
     #[cfg(not(target_os = "linux"))]
     let global_hotkey_ok = {
-        spawn_rdev_listener(&hotkey, tx.clone());
+        // One listener for every combo: rdev only supports one global callback.
+        spawn_rdev_listeners(bindings.clone(), tx.clone());
         true
     };
-
-    #[cfg(target_os = "linux")]
-    if !global_hotkey_ok && ds == DisplayServer::X11 {
-        spawn_rdev_listener(&hotkey, tx.clone());
-        global_hotkey_ok = true;
-    }
 
     // ── Source 3: stdin Enter key (toggle fallback) ──────────────────────────
     {
@@ -733,9 +820,12 @@ pub fn run_hotkey(
         let sr = stdin_recording.clone();
         std::thread::spawn(move || {
             use std::io::BufRead;
-            for _line in std::io::stdin().lock().lines().flatten() {
+            for _line in std::io::stdin().lock().lines().map_while(|r| r.ok()) {
                 let was = sr.fetch_xor(true, Ordering::Relaxed);
-                let _ = tx_stdin.send(!was); // toggle: send true then false
+                let _ = tx_stdin.send(HotkeySignal {
+                    start: !was,
+                    model: None,
+                }); // toggle: send true then false
             }
         });
     }
@@ -793,6 +883,7 @@ pub fn run_hotkey(
         }
     });
 
+    let mm = model_manager.clone();
     let tm = Arc::new(TranscriptionManager::new(
         model_manager,
         config.clone(),
@@ -805,56 +896,97 @@ pub fn run_hotkey(
 
     eprintln!("Ready — hold [{}] and speak\n", combo_str);
 
+    // Open the microphone once and keep the stream warm between takes. The
+    // consumer thread keeps a 300 ms pre-roll, so the first word is captured
+    // even though the key event reaches us a few milliseconds late.
+    let mut recorder: Option<AudioRecorder> = open_recorder(&config);
+
     // ── Hold-to-talk loop ────────────────────────────────────────────────────
-    let mut recorder: Option<AudioRecorder> = None;
+    let mut is_recording = false;
+    // Model for the current take (profile override or the configured default).
+    let mut take_model: Option<String> = None;
 
     for signal in &rx {
-        if signal {
+        if signal.start {
             // ── KEY PRESSED: start recording ─────────────────────────────
             // Ignore if already recording
-            if recorder.is_some() {
+            if is_recording {
                 continue;
             }
 
-            let device_name = config.lock().unwrap().audio.device.clone();
+            // A profile model applies to this take only: the configured model
+            // stays the default, so the main combo returns to it next time.
+            // Cloud mode ignores local models entirely.
+            let (primary, is_cloud) = {
+                let cfg = config.lock().unwrap();
+                (cfg.model.selected.clone(), cfg.cloud.enabled)
+            };
+            let model = if is_cloud {
+                None
+            } else {
+                let requested = signal.model.as_ref().filter(|id| {
+                    mm.get_model_info(id)
+                        .map(|info| {
+                            info.is_downloaded
+                                && info.engine_type
+                                    != crate::managers::model::EngineType::LanguageId
+                        })
+                        .unwrap_or(false)
+                });
+                let fallback = if primary.is_empty() {
+                    None
+                } else {
+                    Some(primary)
+                };
+                requested.cloned().or(fallback)
+            };
+            take_model = model.clone();
 
-            let device = device_name.as_deref().and_then(|n| {
-                crate::audio_toolkit::list_input_devices()
-                    .ok()?
-                    .into_iter()
-                    .find(|d| d.name == n)
-                    .map(|d| d.device)
-            });
+            if let Some(model_id) = model {
+                let tm_preload = tm.clone();
+                eprintln!("[model] take model: {}", model_id);
+                std::thread::spawn(move || {
+                    if let Err(e) = tm_preload.load_model(&model_id) {
+                        eprintln!("[model] preload {} failed: {}", model_id, e);
+                    }
+                });
+            }
 
-            let mut rec = match AudioRecorder::new().map_err(|e| anyhow::anyhow!("{}", e)) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("[error] {}", e);
+            // Re-open lazily if the initial open failed or the stream died.
+            if recorder.is_none() {
+                recorder = open_recorder(&config);
+                if recorder.is_none() {
                     continue;
                 }
-            };
-
-            if let Err(e) = rec.open(device).map_err(|e| anyhow::anyhow!("{}", e)) {
-                eprintln!("[error] microphone: {}", e);
-                continue;
-            }
-            if let Err(e) = rec.start().map_err(|e| anyhow::anyhow!("{}", e)) {
-                eprintln!("[error] start: {}", e);
-                continue;
             }
 
-            recorder = Some(rec);
-            crate::audio_toolkit::sound::play(crate::audio_toolkit::sound::Sound::RecordStart);
-            eprintln!("recording...");
+            match recorder.as_ref().map(|r| r.start()) {
+                Some(Ok(())) => {
+                    is_recording = true;
+                    crate::audio_toolkit::sound::play(
+                        crate::audio_toolkit::sound::Sound::RecordStart,
+                    );
+                    eprintln!("recording...");
+                }
+                Some(Err(e)) => {
+                    eprintln!("[error] start: {}", e);
+                    if let Some(mut rec) = recorder.take() {
+                        let _ = rec.close();
+                    }
+                }
+                None => {}
+            }
         } else {
             // ── KEY RELEASED: stop recording + transcribe + paste ─────────
-            let audio = if let Some(mut rec) = recorder.take() {
-                let a = rec.stop().unwrap_or_default();
-                let _ = rec.close();
-                a
-            } else {
+            if !is_recording {
                 continue; // not recording, ignore release
-            };
+            }
+            is_recording = false;
+
+            let audio = recorder
+                .as_ref()
+                .and_then(|r| r.stop().ok())
+                .unwrap_or_default();
 
             if audio.is_empty() {
                 eprintln!("[skip] no audio captured");
@@ -868,9 +1000,10 @@ pub fn run_hotkey(
 
             let tm_clone = tm.clone();
             let config_clone = config.clone();
+            let model_for_take = take_model.take();
 
             std::thread::spawn(move || {
-                match tm_clone.transcribe(audio) {
+                match tm_clone.transcribe_with_model(audio, model_for_take) {
                     Ok(t) if t.trim().is_empty() => {
                         eprintln!("[transcription] (empty)");
                     }
@@ -897,53 +1030,156 @@ pub fn run_hotkey(
     Ok(())
 }
 
-/// Spawn an rdev-based keyboard listener (macOS / Windows / Linux X11 fallback).
-pub fn spawn_rdev_listener(hotkey: &ParsedHotkey, tx: mpsc::Sender<HotkeySignal>) {
+/// One global combo and the model it activates (`None` = current selection).
+#[derive(Clone, Debug)]
+pub struct HotkeyBinding {
+    pub hotkey: ParsedHotkey,
+    pub model: Option<String>,
+}
+
+/// Spawn one rdev-based keyboard listener for **all** bindings.
+///
+/// rdev keeps a single global callback (`GLOBAL_CALLBACK` on Windows), so a
+/// second `listen()` call replaces the first one's callback. That made the main
+/// hotkey stop working as soon as a language profile was added. Every combo
+/// must therefore live in a single listener.
+///
+/// `grab` (instead of `listen`) lets us swallow the trigger key itself. Without
+/// that, holding Ctrl+Space typewritten spaces into the focused app until the
+/// transcription finished.
+pub fn spawn_rdev_listeners(bindings: Vec<HotkeyBinding>, tx: mpsc::Sender<HotkeySignal>) {
+    if bindings.is_empty() {
+        return;
+    }
+
     let ctrl = Arc::new(AtomicBool::new(false));
     let alt = Arc::new(AtomicBool::new(false));
     let shift = Arc::new(AtomicBool::new(false));
     let meta = Arc::new(AtomicBool::new(false));
-    let combo_active = Arc::new(AtomicBool::new(false));
-    let (c2, a2, sh2, m2) = (ctrl.clone(), alt.clone(), shift.clone(), meta.clone());
-    let active2 = combo_active.clone();
-    let hotkey2 = hotkey.clone();
 
     std::thread::spawn(move || {
-        let cb = move |event: Event| match event.event_type {
-            EventType::KeyPress(key) => {
-                match key {
-                    Key::ControlLeft | Key::ControlRight => c2.store(true, Ordering::Relaxed),
-                    Key::Alt | Key::AltGr => a2.store(true, Ordering::Relaxed),
-                    Key::ShiftLeft | Key::ShiftRight => sh2.store(true, Ordering::Relaxed),
-                    Key::MetaLeft | Key::MetaRight => m2.store(true, Ordering::Relaxed),
-                    _ => {}
-                }
-                if key == hotkey2.trigger {
-                    let ok = (!hotkey2.need_ctrl || c2.load(Ordering::Relaxed))
-                        && (!hotkey2.need_alt || a2.load(Ordering::Relaxed))
-                        && (!hotkey2.need_shift || sh2.load(Ordering::Relaxed))
-                        && (!hotkey2.need_meta || m2.load(Ordering::Relaxed));
-                    if ok && !active2.swap(true, Ordering::Relaxed) {
-                        let _ = tx.send(true);
+        let (c2, a2, sh2, m2) = (ctrl, alt, shift, meta);
+        let active: Vec<AtomicBool> = (0..bindings.len())
+            .map(|_| AtomicBool::new(false))
+            .collect();
+
+        let cb = move |event: Event| -> Option<Event> {
+            let suppress = match &event.event_type {
+                EventType::KeyPress(key) => {
+                    let key = *key;
+                    update_modifiers(key, true, &c2, &a2, &sh2, &m2);
+
+                    // A held trigger repeats key-down events; swallow every
+                    // repeat while its binding is active.
+                    let mut held = false;
+                    for (index, binding) in bindings.iter().enumerate() {
+                        if key == binding.hotkey.trigger && active[index].load(Ordering::Relaxed) {
+                            held = true;
+                        }
+                    }
+                    if held {
+                        true
+                    } else {
+                        // Prefer the most specific matching combo so
+                        // Ctrl+Alt+Space does not also fire Ctrl+Space.
+                        let mut best: Option<usize> = None;
+                        for (index, binding) in bindings.iter().enumerate() {
+                            if key == binding.hotkey.trigger
+                                && modifiers_match(&binding.hotkey, &c2, &a2, &sh2, &m2)
+                            {
+                                let specificity = binding.hotkey.need_ctrl as u8
+                                    + binding.hotkey.need_alt as u8
+                                    + binding.hotkey.need_shift as u8
+                                    + binding.hotkey.need_meta as u8;
+                                let best_specificity = best
+                                    .map(|current| {
+                                        let current = &bindings[current].hotkey;
+                                        current.need_ctrl as u8
+                                            + current.need_alt as u8
+                                            + current.need_shift as u8
+                                            + current.need_meta as u8
+                                    })
+                                    .unwrap_or(0);
+                                if best.is_none() || specificity > best_specificity {
+                                    best = Some(index);
+                                }
+                            }
+                        }
+
+                        if let Some(index) = best {
+                            if !active[index].swap(true, Ordering::Relaxed) {
+                                let _ = tx.send(HotkeySignal {
+                                    start: true,
+                                    model: bindings[index].model.clone(),
+                                });
+                            }
+                            true
+                        } else {
+                            false
+                        }
                     }
                 }
-            }
-            EventType::KeyRelease(key) => {
-                match key {
-                    Key::ControlLeft | Key::ControlRight => c2.store(false, Ordering::Relaxed),
-                    Key::Alt | Key::AltGr => a2.store(false, Ordering::Relaxed),
-                    Key::ShiftLeft | Key::ShiftRight => sh2.store(false, Ordering::Relaxed),
-                    Key::MetaLeft | Key::MetaRight => m2.store(false, Ordering::Relaxed),
-                    _ => {}
+                EventType::KeyRelease(key) => {
+                    let key = *key;
+                    update_modifiers(key, false, &c2, &a2, &sh2, &m2);
+
+                    let mut suppressed = false;
+                    for (index, binding) in bindings.iter().enumerate() {
+                        if key == binding.hotkey.trigger
+                            && active[index].swap(false, Ordering::Relaxed)
+                        {
+                            let _ = tx.send(HotkeySignal {
+                                start: false,
+                                model: binding.model.clone(),
+                            });
+                            suppressed = true;
+                        }
+                    }
+                    suppressed
                 }
-                if key == hotkey2.trigger && active2.swap(false, Ordering::Relaxed) {
-                    let _ = tx.send(false);
-                }
+                _ => false,
+            };
+
+            if suppress {
+                None
+            } else {
+                Some(event)
             }
-            _ => {}
         };
-        if let Err(e) = listen(cb) {
+
+        if let Err(e) = grab(cb) {
             warn!("rdev listener stopped: {:?}", e);
         }
     });
+}
+
+fn update_modifiers(
+    key: Key,
+    pressed: bool,
+    ctrl: &AtomicBool,
+    alt: &AtomicBool,
+    shift: &AtomicBool,
+    meta: &AtomicBool,
+) {
+    let value = pressed;
+    match key {
+        Key::ControlLeft | Key::ControlRight => ctrl.store(value, Ordering::Relaxed),
+        Key::Alt | Key::AltGr => alt.store(value, Ordering::Relaxed),
+        Key::ShiftLeft | Key::ShiftRight => shift.store(value, Ordering::Relaxed),
+        Key::MetaLeft | Key::MetaRight => meta.store(value, Ordering::Relaxed),
+        _ => {}
+    }
+}
+
+fn modifiers_match(
+    hotkey: &ParsedHotkey,
+    ctrl: &AtomicBool,
+    alt: &AtomicBool,
+    shift: &AtomicBool,
+    meta: &AtomicBool,
+) -> bool {
+    (!hotkey.need_ctrl || ctrl.load(Ordering::Relaxed))
+        && (!hotkey.need_alt || alt.load(Ordering::Relaxed))
+        && (!hotkey.need_shift || shift.load(Ordering::Relaxed))
+        && (!hotkey.need_meta || meta.load(Ordering::Relaxed))
 }

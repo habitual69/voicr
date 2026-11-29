@@ -79,8 +79,12 @@ pub async fn run_interactive_setup(
         None,
     )?;
 
-    // Also run the normal ensure_ready steps (linux uinput, macos access)
-    ensure_ready(&mut config_arc.lock().unwrap(), &mm).await?;
+    // Run setup against a local copy and persist afterwards: a std `MutexGuard`
+    // must not be held across an await point.
+    let mut cfg = config_arc.lock().unwrap().clone();
+    ensure_ready(&mut cfg, &mm).await?;
+    crate::config::save_config(&cfg)?;
+    *config_arc.lock().unwrap() = cfg;
 
     println!("Setup complete!");
     Ok(())

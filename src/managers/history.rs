@@ -82,19 +82,23 @@ impl HistoryManager {
         Ok(Connection::open(&self.db_path)?)
     }
 
-    pub async fn save_transcription(
+    pub fn save_transcription(
         &self,
         audio_samples: Vec<f32>,
         transcription_text: String,
         post_processed_text: Option<String>,
         post_process_prompt: Option<String>,
     ) -> Result<()> {
-        let timestamp = Utc::now().timestamp();
-        let file_name = format!("voicr-{}.wav", timestamp);
+        let now = Utc::now();
+        let timestamp = now.timestamp();
+        // Millisecond resolution keeps two recordings made in the same second
+        // from overwriting each other's WAV file.
+        let file_timestamp = now.timestamp_millis();
+        let file_name = format!("voicr-{}.wav", file_timestamp);
         let title = self.format_timestamp_title(timestamp);
 
         let file_path = self.recordings_dir.join(&file_name);
-        save_wav_file(file_path, &audio_samples).await?;
+        save_wav_file(file_path, &audio_samples)?;
 
         let conn = self.get_connection()?;
         conn.execute(
@@ -183,7 +187,7 @@ impl HistoryManager {
         Ok(())
     }
 
-    pub async fn get_history_entries(&self) -> Result<Vec<HistoryEntry>> {
+    pub fn get_history_entries(&self) -> Result<Vec<HistoryEntry>> {
         let conn = self.get_connection()?;
         let mut stmt = conn.prepare(
             "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt \
@@ -210,7 +214,7 @@ impl HistoryManager {
         Ok(entries)
     }
 
-    pub async fn get_entry_by_id(&self, id: i64) -> Result<Option<HistoryEntry>> {
+    pub fn get_entry_by_id(&self, id: i64) -> Result<Option<HistoryEntry>> {
         let conn = self.get_connection()?;
         let mut stmt = conn.prepare(
             "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt \
@@ -235,7 +239,7 @@ impl HistoryManager {
         Ok(entry)
     }
 
-    pub async fn toggle_saved_status(&self, id: i64) -> Result<()> {
+    pub fn toggle_saved_status(&self, id: i64) -> Result<()> {
         let conn = self.get_connection()?;
         let current_saved: bool = conn.query_row(
             "SELECT saved FROM transcription_history WHERE id = ?1",
@@ -249,8 +253,8 @@ impl HistoryManager {
         Ok(())
     }
 
-    pub async fn delete_entry(&self, id: i64) -> Result<()> {
-        if let Some(entry) = self.get_entry_by_id(id).await? {
+    pub fn delete_entry(&self, id: i64) -> Result<()> {
+        if let Some(entry) = self.get_entry_by_id(id)? {
             let file_path = self.recordings_dir.join(&entry.file_name);
             if file_path.exists() {
                 if let Err(e) = fs::remove_file(&file_path) {
