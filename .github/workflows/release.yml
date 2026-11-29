@@ -68,10 +68,23 @@ jobs:
           key: ${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ matrix.target }}-cargo-
 
-      # Linux: ALSA (cpal) + XTest (rdev global hotkey)
+      # Linux: ALSA (cpal) + XTest (rdev global hotkey) + CMake/libclang (CPU Whisper)
       - name: Install Linux deps
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxtst-dev libevdev-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxtst-dev libevdev-dev pkg-config cmake libclang-dev
+
+      # whisper-rs-sys uses bindgen; provide libclang on Windows.
+      - name: Configure libclang (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $candidates = @("C:\Program Files\LLVM\bin", "C:\Program Files (x86)\LLVM\bin")
+          $llvm = $candidates | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+          if (-not $llvm) {
+            choco install llvm -y --no-progress
+            $llvm = "C:\Program Files\LLVM\bin"
+          }
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}

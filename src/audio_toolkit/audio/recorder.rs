@@ -1,7 +1,11 @@
 use std::{
+    collections::VecDeque,
     io::Error,
-    sync::{mpsc, Arc, Mutex},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 use cpal::{
@@ -16,9 +20,16 @@ use crate::audio_toolkit::{
     VoiceActivityDetector,
 };
 
+/// Keep the last 300 ms (10 × 30 ms frames) of idle audio. When recording
+/// starts, these frames are prepended so the first phonemes are not lost while
+/// the hotkey signal travels to the recorder.
+const PRE_ROLL_FRAMES: usize = 10;
+
 enum Cmd {
     Start,
     Stop(mpsc::Sender<Vec<f32>>),
+    /// Copy of the samples captured so far (used by mid-speech language ID).
+    Snapshot(mpsc::Sender<Vec<f32>>),
     Shutdown,
 }
 
@@ -27,6 +38,9 @@ pub struct AudioRecorder {
     cmd_tx: Option<mpsc::Sender<Cmd>>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
     vad: Option<Arc<Mutex<Box<dyn vad::VoiceActivityDetector>>>>,
+    /// Set by the consumer thread once VAD has observed speech end and the
+    /// hangover window has elapsed. Used by `--auto-stop`.
+    speech_ended: Arc<AtomicBool>,
 }
 
 impl AudioRecorder {
@@ -36,7 +50,21 @@ impl AudioRecorder {
             cmd_tx: None,
             worker_handle: None,
             vad: None,
+            speech_ended: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// True once speech was detected and then ended (VAD hangover elapsed).
+    /// Always false when no VAD is attached.
+    pub fn speech_ended(&self) -> bool {
+        self.speech_ended.load(Ordering::Relaxed)
+    }
+
+    /// Name of the input device this recorder is attached to, if known.
+    /// Used to notice when the configured microphone changes while the
+    /// recorder is being kept warm between takes.
+    pub fn device_name(&self) -> Option<String> {
+        self.device.as_ref().and_then(|d| d.name().ok())
     }
 
     pub fn with_vad(mut self, vad: Box<dyn VoiceActivityDetector>) -> Self {
@@ -63,6 +91,7 @@ impl AudioRecorder {
 
         let thread_device = device.clone();
         let vad = self.vad.clone();
+        let speech_ended = self.speech_ended.clone();
 
         let worker = std::thread::spawn(move || {
             let init_result = (|| -> Result<(cpal::Stream, u32), String> {
@@ -131,7 +160,7 @@ impl AudioRecorder {
             match init_result {
                 Ok((stream, sample_rate)) => {
                     let _ = init_tx.send(Ok(()));
-                    run_consumer(sample_rate, vad, sample_rx, cmd_rx);
+                    run_consumer(sample_rate, vad, speech_ended, sample_rx, cmd_rx);
                     drop(stream);
                 }
                 Err(error_message) => {
@@ -181,6 +210,17 @@ impl AudioRecorder {
             tx.send(Cmd::Stop(resp_tx))?;
         }
         Ok(resp_rx.recv()?)
+    }
+
+    /// Clone of the audio captured since `start` was called. Safe to call while
+    /// recording; used by the mid-speech language detector.
+    pub fn snapshot(&self) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        let (resp_tx, resp_rx) = mpsc::channel();
+        if let Some(tx) = &self.cmd_tx {
+            tx.send(Cmd::Snapshot(resp_tx))?;
+            return Ok(resp_rx.recv()?);
+        }
+        Ok(Vec::new())
     }
 
     pub fn close(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -277,6 +317,7 @@ impl AudioRecorder {
 fn run_consumer(
     in_sample_rate: u32,
     vad: Option<Arc<Mutex<Box<dyn vad::VoiceActivityDetector>>>>,
+    speech_ended: Arc<AtomicBool>,
     sample_rx: mpsc::Receiver<Vec<f32>>,
     cmd_rx: mpsc::Receiver<Cmd>,
 ) {
@@ -288,61 +329,131 @@ fn run_consumer(
 
     let mut processed_samples = Vec::<f32>::new();
     let mut recording = false;
+    let mut saw_speech = false;
+    let mut pre_roll: VecDeque<Vec<f32>> = VecDeque::with_capacity(PRE_ROLL_FRAMES + 1);
 
     fn handle_frame(
         samples: &[f32],
         recording: bool,
         vad: &Option<Arc<Mutex<Box<dyn vad::VoiceActivityDetector>>>>,
+        saw_speech: &mut bool,
+        speech_ended: &AtomicBool,
+        pre_roll: &mut VecDeque<Vec<f32>>,
         out_buf: &mut Vec<f32>,
     ) {
         if !recording {
+            // Keep a rolling pre-roll of idle audio. When the hotkey is pressed,
+            // the first speech happens before `Cmd::Start` reaches this thread;
+            // prepending these frames prevents clipped words.
+            pre_roll.push_back(samples.to_vec());
+            while pre_roll.len() > PRE_ROLL_FRAMES {
+                pre_roll.pop_front();
+            }
             return;
         }
 
         if let Some(vad_arc) = vad {
             let mut det = vad_arc.lock().unwrap();
             match det.push_frame(samples).unwrap_or(VadFrame::Speech(samples)) {
-                VadFrame::Speech(buf) => out_buf.extend_from_slice(buf),
-                VadFrame::Noise => {}
+                VadFrame::Speech(buf) => {
+                    *saw_speech = true;
+                    out_buf.extend_from_slice(buf);
+                }
+                VadFrame::Noise => {
+                    // The hangover window has elapsed: report speech end so the
+                    // caller can stop on silence (`--auto-stop`).
+                    if *saw_speech {
+                        speech_ended.store(true, Ordering::Relaxed);
+                    }
+                }
             }
         } else {
             out_buf.extend_from_slice(samples);
         }
     }
 
-    loop {
-        let raw = match sample_rx.recv() {
-            Ok(s) => s,
-            Err(_) => break,
-        };
-
+    while let Ok(raw) = sample_rx.recv() {
         frame_resampler.push(&raw, &mut |frame: &[f32]| {
-            handle_frame(frame, recording, &vad, &mut processed_samples)
+            handle_frame(
+                frame,
+                recording,
+                &vad,
+                &mut saw_speech,
+                &speech_ended,
+                &mut pre_roll,
+                &mut processed_samples,
+            )
         });
 
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 Cmd::Start => {
                     processed_samples.clear();
+                    // Include the audio captured just before the Start command.
+                    for frame in pre_roll.drain(..) {
+                        processed_samples.extend_from_slice(&frame);
+                    }
                     recording = true;
+                    saw_speech = false;
+                    speech_ended.store(false, Ordering::Relaxed);
                     if let Some(v) = &vad {
                         v.lock().unwrap().reset();
                     }
                 }
                 Cmd::Stop(reply_tx) => {
+                    // Keep capturing for a short tail after the release
+                    // signal so the last phoneme is not clipped by event
+                    // latency between the hotkey and the daemon.
+                    let tail_deadline = Instant::now() + Duration::from_millis(120);
+                    while Instant::now() < tail_deadline {
+                        if let Ok(samples) = sample_rx.recv_timeout(Duration::from_millis(10)) {
+                            frame_resampler.push(&samples, &mut |frame: &[f32]| {
+                                handle_frame(
+                                    frame,
+                                    true,
+                                    &vad,
+                                    &mut saw_speech,
+                                    &speech_ended,
+                                    &mut pre_roll,
+                                    &mut processed_samples,
+                                )
+                            });
+                        }
+                    }
+
                     recording = false;
 
                     while let Ok(remaining) = sample_rx.try_recv() {
                         frame_resampler.push(&remaining, &mut |frame: &[f32]| {
-                            handle_frame(frame, true, &vad, &mut processed_samples)
+                            handle_frame(
+                                frame,
+                                true,
+                                &vad,
+                                &mut saw_speech,
+                                &speech_ended,
+                                &mut pre_roll,
+                                &mut processed_samples,
+                            )
                         });
                     }
 
                     frame_resampler.finish(&mut |frame: &[f32]| {
-                        handle_frame(frame, true, &vad, &mut processed_samples)
+                        handle_frame(
+                            frame,
+                            true,
+                            &vad,
+                            &mut saw_speech,
+                            &speech_ended,
+                            &mut pre_roll,
+                            &mut processed_samples,
+                        )
                     });
 
+                    pre_roll.clear();
                     let _ = reply_tx.send(std::mem::take(&mut processed_samples));
+                }
+                Cmd::Snapshot(reply_tx) => {
+                    let _ = reply_tx.send(processed_samples.clone());
                 }
                 Cmd::Shutdown => return,
             }

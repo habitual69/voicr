@@ -43,9 +43,14 @@ Run **fully offline** with a local model, or add `--cloud` to route transcriptio
 ## Features
 
 - **Hold-to-talk hotkey** — configurable combo (`Ctrl+Space` by default), pastes into the active window automatically
+- **Desktop tray icon (Windows)** — animated status icon (idle pulse, red recording, transcribing spinner) and a quick menu for start/stop, model switching, settings, and quit
+- **Floating desktop badge (Windows)** — a draggable, always-on-top status badge; click/right-click for the same quick menu, drag anywhere and the position is remembered
+- **Per-language hotkeys** — bind extra combos to specific models (`ctrl+alt+h` → Hindi, `ctrl+alt+a` → Assamese); the model preloads while you speak
+- **Auto language routing** — an optional VoxLingua107 ECAPA detector listens ~1.5 s into the take and switches to the matching IndicConformer model while you keep speaking
+- **Vocabulary & snippets** — deterministic whole-word replacements such as `github => GitHub` or canned signature expansions, applied to local and cloud transcripts
 - **Daemon mode** — persistent background process, scriptable over a Unix socket with newline-delimited JSON
 - **Local Web UI** — built-in token-protected configuration dashboard (`http://127.0.0.1:7898`): a dark, console-style dashboard covering every setting — switch models, tune VAD/hotkey/language, pick audio devices, and configure cloud providers
-- **Multiple engines** — Parakeet, Moonshine (streaming), SenseVoice, GigaAM, Whisper (including custom `.bin` auto-discovery)
+- **Multiple engines** — Parakeet, Moonshine (streaming), SenseVoice, GigaAM, IndicConformer, Whisper (including custom `.bin` auto-discovery)
 - **Multi-provider Cloud mode** — route transcription through **Groq**, **OpenAI**, **Sarvam AI**, or any custom OpenAI-compatible endpoint with dynamic model fetching
 - **Auto-start on login** — single-command or one-click toggle to automatically start voicr when logging into your desktop
 - **Multilingual paste** — auto-detects Unicode text and uses clipboard + Ctrl+V; ASCII text uses zero-latency keystroke typing
@@ -87,15 +92,25 @@ sudo mv voicr /usr/local/bin/
 
 Download `voicr-windows-x86_64.exe`, rename it to `voicr.exe`, and move it to a folder in your `%PATH%` (e.g. `C:\Windows\System32\`).
 
-> **Note:** Daemon mode requires Linux or macOS (Unix socket).
+> **Note:** On Linux and macOS the daemon listens on a per-user Unix socket (`$XDG_RUNTIME_DIR/voicr/voicr.sock`, falling back to a per-user temp directory) with `0600` permissions. On Windows it uses the `\\.\pipe\voicr` named pipe.
 
 ### Build from source
 
 Requires [Rust](https://rustup.rs/) stable.
 
+The default build includes the CPU Whisper backend (whisper.cpp), which needs CMake and libclang for bindgen:
+
 ```bash
-# Linux: install ALSA headers first
-sudo apt-get install libasound2-dev pkg-config
+# Linux (Debian/Ubuntu)
+sudo apt-get install -y libasound2-dev pkg-config cmake libclang-dev
+
+# macOS
+xcode-select --install        # clang + libclang
+brew install cmake            # if not already installed
+
+# Windows
+# Install Visual Studio Build Tools (Desktop development with C++) and LLVM,
+# then set LIBCLANG_PATH to the LLVM bin directory (contains libclang.dll).
 
 git clone https://github.com/habitual69/voicr
 cd voicr
@@ -103,10 +118,18 @@ cargo build --release
 # binary at: target/release/voicr
 ```
 
-Enable Whisper support (requires Vulkan SDK: `libvulkan-dev glslang-tools`):
+To build without CPU Whisper (and without the libclang/CMake requirement):
+```bash
+cargo build --release --no-default-features
+```
+
+The default build includes a CPU-only Whisper backend (whisper.cpp), so the multilingual Whisper models — including Hindi, Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Urdu, Assamese and Sindhi — run without a GPU.
+
+For Vulkan-accelerated Whisper on Linux/Windows (or Metal on macOS), build with the GPU backend:
 ```bash
 cargo build --release --features whisper
 ```
+This requires the Vulkan SDK (`libvulkan-dev` + `glslang-tools` on Ubuntu).
 
 ---
 
@@ -185,7 +208,7 @@ On first run, voicr downloads the recommended model automatically. After that, j
 Starts a background daemon that listens on a Unix socket for commands.
 
 ```bash
-voicr daemon                          # uses /tmp/voicr.sock
+voicr daemon                          # default per-user socket (see below)
 voicr daemon --socket /run/voicr.sock # custom socket path
 ```
 
@@ -212,9 +235,9 @@ voicr send toggle --wait
 One-shot: record from microphone, transcribe, print result.
 
 ```bash
-voicr transcribe                      # record until Ctrl+C
+voicr transcribe                      # record until Ctrl+C (5 min safety cap)
 voicr transcribe --duration 10        # stop after 10 seconds
-voicr transcribe --auto-stop          # stop on silence
+voicr transcribe --auto-stop          # stop when you stop speaking
 voicr transcribe --no-vad             # disable silence filtering
 voicr transcribe --file audio.wav     # transcribe a WAV file
 voicr transcribe --output result.txt  # save to file instead of stdout
@@ -228,6 +251,15 @@ Push-to-talk mode with a custom hotkey combo.
 voicr hotkey                          # uses configured combo
 voicr hotkey --combo "alt+shift+r"    # override combo
 voicr hotkey --no-paste               # print to stdout instead of pasting
+```
+
+### `voicr lid`
+
+Identify the spoken language in a WAV file with the VoxLingua107 detector
+(download it from the Web UI first).
+
+```bash
+voicr lid --file recording.wav        # prints the top languages and confidence
 ```
 
 ### `voicr model`
@@ -290,14 +322,23 @@ http://127.0.0.1:7898
 
 The dashboard is a single self-contained page served directly from the binary: all styles are precompiled and inlined, so it renders identically with no internet access (fonts load as a progressive enhancement).
 
-All settings pages live in a sidebar with a live status strip (daemon state, port, version):
+The sidebar is grouped into **Workspace**, **Recognition**, **Capture**, **Text & delivery**, and **Services & system**. A new **Overview** page shows the live daemon state (idle / recording / transcribing), the loaded and default models, the global hotkey, language profiles, and auto-routing status, with shortcuts into each category. A live status pill in the header is fed by `/api/status`.
 
 - **Model** — a model gallery with per-model status badges (Loaded / Ready on disk / Downloading / Not downloaded), architecture captions, disk sizes, a live search filter, and explicit **Download / Switch to** buttons. A **Local | Cloud** banner on the same page toggles the active transcription mode
-- **Hotkey / Audio / Transcription / Output / History** — settings cards with hints for every option
+- **Hotkey / Audio / Transcription / Output / History** — settings cards with hints for every option. **Hotkey** also has a per-language profile editor (click-to-record shortcut + model picker), and **Transcription** has the vocabulary/snippet editor (`heard phrase => replacement`), fuzzy custom words, and the auto-language-detection card (toggle, confidence, detector download). The **History** page also lists recent transcriptions (search, audio playback, star, delete) backed by `/api/history`
+- **Downloads & retention** — every transcription made in daemon, hotkey, or one-shot mode is archived to the local SQLite history when `history.enabled` is on
 - **Cloud** — provider selection (Groq, OpenAI, Sarvam AI, Custom) with API keys and dynamic **Fetch Models**
-- **System** — autostart-on-login toggle and the Web UI port
+- **System** — autostart-on-login toggle, the Web UI port, and toggles for the tray icon and floating desktop badge
 
-Changes are staged in the browser; press **Save** (or `Ctrl+S`) to write them, and **Restart daemon** when a change needs a fresh daemon (hotkey combo, web port). Model selection applies instantly — a running model hot-swaps without dropping the hotkey.
+Changes are staged in the browser; press **Save** (or `Ctrl+S`) to write them. Settings that need a fresh process restart the daemon automatically, and the page reloads (or moves to the new Web UI port) once the replacement is up. The **Restart daemon** button remains as a manual override. Model selection applies instantly — the daemon preloads the chosen model in the background so the next hotkey press does not wait for a load.
+
+Auto language detection uses the VoxLingua107 ECAPA detector (~22 MB, downloaded separately). It analyzes the take while you speak and switches only when the confidence clears the threshold and the matching per-language model is already downloaded; otherwise the current model stays. Closely related languages (Hindi/Urdu/Nepali, Assamese/Bengali) and very short clips can be confused — use per-language profiles where precision matters. Odia has no detector label, so it cannot be auto-routed.
+
+Per-language profiles let one key be bound per model (for example `ctrl+alt+h` → Hindi, `ctrl+alt+a` → Assamese). Pressing a profile combo selects and preloads that model while the take is being recorded, so the model load overlaps with speech instead of delaying the result.
+
+Vocabulary replacements are deterministic, case-insensitive, whole-word phrase swaps applied to local and cloud transcripts alike: `github => GitHub`, `my signature => Best regards, Arbind`. Longer phrases win over shorter ones, and punctuation around a match is preserved.
+
+The daemon keeps the microphone stream warm between takes with a 300 ms pre-roll and a short tail flush on release, so the first and last words are not clipped by hotkey latency. A change to the configured input device is picked up on the next recording.
 
 ---
 
@@ -308,18 +349,57 @@ Changes are staged in the browser; press **Save** (or `Ctrl+S`) to write them, a
 | `moonshine-tiny-streaming-en` | Moonshine V2 Tiny | 31 MB | English | Ultra-fast, lowest latency |
 | `moonshine-base` | Moonshine Base | 58 MB | English | Fast, handles accents well |
 | `moonshine-small-streaming-en` | Moonshine V2 Small | 100 MB | English | Great speed/accuracy balance |
+| `moonshine-tiny` | Moonshine Tiny (EN) | 106 MB | English | CPU-only, ultra-low RAM |
+| `moonshine-tiny-ar` | Moonshine Tiny (AR) | 144 MB | Arabic | CPU-only, ultra-low RAM |
+| `moonshine-tiny-zh` | Moonshine Tiny (ZH) | 144 MB | Chinese | CPU-only, ultra-low RAM |
+| `moonshine-tiny-ja` | Moonshine Tiny (JA) | 144 MB | Japanese | CPU-only, ultra-low RAM |
+| `moonshine-tiny-ko` | Moonshine Tiny (KO) | 144 MB | Korean | CPU-only, ultra-low RAM |
+| `moonshine-tiny-uk` | Moonshine Tiny (UK) | 144 MB | Ukrainian | CPU-only, ultra-low RAM |
+| `moonshine-tiny-vi` | Moonshine Tiny (VI) | 144 MB | Vietnamese | CPU-only, ultra-low RAM |
 | `sense-voice-int8` | SenseVoice | 160 MB | EN / ZH / JA | CJK + English specialist |
 | `moonshine-medium-streaming-en` | Moonshine V2 Medium | 192 MB | English | Near-Parakeet accuracy |
 | `gigaam-v3-e2e-ctc` | GigaAM v3 | 225 MB | Multilingual | Strong on Russian |
 | `parakeet-tdt-0.6b-v2` | Parakeet V2 | 473 MB | English | Best English accuracy |
 | `parakeet-tdt-0.6b-v3` ⭐ | Parakeet V3 | 478 MB | 25 European | Best overall — recommended |
-| `small` | Whisper Small | 487 MB | 100+ | Multilingual, translation |
+| `tiny` | Whisper Tiny | 75 MB | 100+ | CPU-friendly; low accuracy for Indian languages |
+| `base` | Whisper Base | 142 MB | 100+ | Low RAM; use Small for Hindi |
+| `small` | Whisper Small | 487 MB | 100+ | Multilingual; fallback for languages not covered by IndicConformer |
 | `medium` | Whisper Medium | 492 MB | 100+ | Higher accuracy, slower |
 | `large` | Whisper Large | 1100 MB | 100+ | Max accuracy, slow |
 | `turbo` | Whisper Turbo | 1600 MB | 100+ | Balanced large variant |
 | `breeze-asr` | Breeze ASR | 1080 MB | ZH-TW / EN | Taiwanese Mandarin specialist |
 
-⭐ Recommended starting point. Whisper models require `--features whisper` at build time.
+⭐ Recommended starting point. Whisper runs on CPU by default (no GPU needed); `--features whisper` adds Vulkan/Metal acceleration. Whisper supports 100+ languages including Hindi, Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Urdu, Assamese and Sindhi.
+
+The `moonshine-tiny*` models are CPU-only ONNX models (106–144 MB on disk) and are intended for low-spec machines: 8 GB of RAM and no GPU is sufficient. They are language-specific, so pick the model matching the speech (EN, AR, ZH, JA, KO, UK, or VI). They are downloaded as a small ONNX encoder/decoder pair plus a tokenizer, not a single archive.
+
+For **Hindi, Bengali, Gujarati, Kannada, Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu, Urdu and Assamese**, use **IndicConformer 120M** (recommended): fast CPU-only CTC models, ~470 MB each, about **0.6 s for a 12 s clip** and ~630 MB RAM. Whisper Small is a fallback for languages not covered by IndicConformer; Whisper Tiny/Base are faster but less accurate, and Base may render Hindi in Urdu script.
+
+### IndicConformer 120M (recommended for Indian languages)
+
+Per-language CPU-only CTC models. Download only the language you need:
+
+| ID | Language |
+|----|----------|
+| `indicconformer-120m-as` | Assamese |
+| `indicconformer-120m-bn` | Bengali |
+| `indicconformer-120m-gu` | Gujarati |
+| `indicconformer-120m-hi` | Hindi |
+| `indicconformer-120m-kn` | Kannada |
+| `indicconformer-120m-ml` | Malayalam |
+| `indicconformer-120m-mr` | Marathi |
+| `indicconformer-120m-or` | Odia |
+| `indicconformer-120m-pa` | Punjabi |
+| `indicconformer-120m-ta` | Tamil |
+| `indicconformer-120m-te` | Telugu |
+| `indicconformer-120m-ur` | Urdu |
+
+```bash
+voicr model download indicconformer-120m-hi
+voicr model set indicconformer-120m-hi
+```
+
+Models are derived from AI4Bharat's IndicConformer (MIT); the ONNX conversions are by `sulabhkatiyar` and licensed **CC-BY-4.0** — attribution is required when redistributing them.
 
 Models are stored in `~/.local/share/voicr/models/` (Linux/macOS) or `%APPDATA%\voicr\models\` (Windows).
 
@@ -342,7 +422,8 @@ vad_enabled = true              # silence filtering for --auto-stop transcriptio
 vad_threshold = 0.3             # VAD sensitivity (0.0–1.0, lower = more sensitive)
 vad_hangover_frames = 8         # silence frames before stopping (1 frame = 30ms)
 vad_prefill_frames = 5          # lead-in frames captured before speech onset
-max_duration_secs = 0           # max recording length in seconds (0 = unlimited)
+max_duration_secs = 0           # max recording length in seconds for one-shot transcription
+                                # (0 = 5-minute safety cap)
 device = ""                     # audio device name (empty = system default)
 
 [model]
@@ -353,9 +434,22 @@ unload_timeout = "never"        # when to unload model from memory after use
 [transcription]
 language = "auto"               # language code or "auto" for detection
 translate_to_english = false    # translate to English (Whisper only)
-custom_words = []               # words to boost recognition for (e.g. ["Alice", "Bob"])
+custom_words = []               # fuzzy-correct near-misses (e.g. ["Alice", "Bob"])
 filter_filler_words = true      # remove um/uh/etc from output
 word_correction_threshold = 0.3
+app_language = "en"             # language used to pick filler-word defaults
+auto_route = false              # detect the language mid-take and switch models
+lid_threshold = 0.6             # detector confidence needed before switching
+
+# Deterministic whole-word replacements / snippets, applied to every
+# transcript (local and cloud). Case-insensitive; longer phrases win.
+[[transcription.replacements]]
+from = "github"
+to = "GitHub"
+
+[[transcription.replacements]]
+from = "my signature"
+to = "Best regards, Arbind"
 
 [history]
 enabled = true                  # save transcriptions to local SQLite database
@@ -371,6 +465,28 @@ append_trailing_space = false
 
 [hotkey]
 combo = "ctrl+space"            # global hotkey combo
+
+# Extra hold-to-talk combos. Pressing one selects its model before recording,
+# so each language can get its own key. Requires a daemon restart.
+[[hotkey.profiles]]
+combo = "ctrl+alt+h"
+model = "indicconformer-120m-hi"
+
+[[hotkey.profiles]]
+combo = "ctrl+alt+a"
+model = "indicconformer-120m-as"
+
+[tray]
+enabled = true                  # animated status icon + quick menu (Windows)
+                                # Linux/macOS: native tray backends are not included yet
+
+[float]
+enabled = true                  # draggable always-on-top status badge (Windows)
+                                # x/y are saved automatically when you drag it
+
+[web]
+enabled = true                  # serve the local config UI
+port = 7898
 
 [cloud]
 enabled = false                 # use cloud transcription instead of a local model
@@ -449,10 +565,11 @@ The daemon speaks newline-delimited JSON over a Unix socket. Any number of clien
 
 ### Integrations
 
-**Auto-type transcriptions (X11)**
+**Auto-type transcriptions (X11)** — replace the socket path with the one the
+daemon prints at startup (default: `$XDG_RUNTIME_DIR/voicr/voicr.sock`).
 ```bash
 voicr daemon &
-nc -U /tmp/voicr.sock | while IFS= read -r line; do
+nc -U "$XDG_RUNTIME_DIR/voicr/voicr.sock" | while IFS= read -r line; do
   text=$(echo "$line" | jq -r 'select(.type=="transcription") | .text')
   [ -n "$text" ] && xdotool type --clearmodifiers "$text"
 done
@@ -462,7 +579,7 @@ done
 ```
 # ~/.config/sxhkd/sxhkdrc
 super + space
-    echo '{"cmd":"toggle"}' | nc -U /tmp/voicr.sock
+    echo '{"cmd":"toggle"}' | nc -U "$XDG_RUNTIME_DIR/voicr/voicr.sock"
 ```
 
 **Pipe to an LLM**

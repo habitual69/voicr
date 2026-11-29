@@ -170,28 +170,25 @@ fn preserve_case_pattern(original: &str, replacement: &str) -> String {
     }
 }
 
-/// Extracts punctuation prefix and suffix from a word
+/// Extracts punctuation prefix and suffix from a word.
+///
+/// Offsets are kept in bytes (not characters) so slicing stays valid for
+/// non-ASCII punctuation: `„Hallo"`, `«bonjour»`, CJK punctuation, etc.
 fn extract_punctuation(word: &str) -> (&str, &str) {
-    let prefix_end = word.chars().take_while(|c| !c.is_alphanumeric()).count();
+    let prefix_end = word
+        .char_indices()
+        .find(|(_, c)| c.is_alphanumeric())
+        .map(|(index, _)| index)
+        .unwrap_or(word.len());
+
     let suffix_start = word
         .char_indices()
         .rev()
-        .take_while(|(_, c)| !c.is_alphanumeric())
-        .count();
+        .find(|(_, c)| c.is_alphanumeric())
+        .map(|(index, c)| index + c.len_utf8())
+        .unwrap_or(0);
 
-    let prefix = if prefix_end > 0 {
-        &word[..prefix_end]
-    } else {
-        ""
-    };
-
-    let suffix = if suffix_start > 0 {
-        &word[word.len() - suffix_start..]
-    } else {
-        ""
-    };
-
-    (prefix, suffix)
+    (&word[..prefix_end], &word[suffix_start..])
 }
 
 /// Returns filler words appropriate for the given language code.
@@ -320,6 +317,119 @@ pub fn filter_transcription_output(
     filtered.trim().to_string()
 }
 
+/// Characters treated as punctuation when matching vocabulary entries.
+/// Includes non-ASCII punctuation used by Indic and European scripts so
+/// combining marks (which are not alphanumeric) stay part of the word.
+fn is_punctuation_char(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '।' | '॥'
+                | '…'
+                | '—'
+                | '–'
+                | '‘'
+                | '’'
+                | '“'
+                | '”'
+                | '«'
+                | '»'
+                | '„'
+                | '¿'
+                | '¡'
+                | '·'
+                | '•'
+        )
+}
+
+/// Splits a word into (leading punctuation, core, trailing punctuation).
+fn split_word_punctuation(word: &str) -> (&str, &str, &str) {
+    let core = word.trim_matches(is_punctuation_char);
+    if core.is_empty() {
+        return ("", "", word);
+    }
+    let start = word.find(core).unwrap_or(0);
+    (&word[..start], core, &word[start + core.len()..])
+}
+
+fn normalize_word(word: &str) -> String {
+    split_word_punctuation(word).1.to_lowercase()
+}
+
+/// Applies deterministic whole-word phrase replacements.
+///
+/// Matching is case-insensitive and only fires on whole words: `cat` will not
+/// touch `concatenate`. Longer phrases win, so a multi-word snippet is applied
+/// before a shorter word it contains. Replacements are inserted verbatim —
+/// useful for names, casing, and canned signature snippets. Punctuation
+/// around a matched word is preserved.
+pub fn apply_replacements<'a, I>(text: &str, replacements: I) -> String
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    // (normalized trigger words, replacement) sorted longest phrase first.
+    let mut rules: Vec<(Vec<String>, &str)> = replacements
+        .into_iter()
+        .filter_map(|(from, to)| {
+            let words: Vec<String> = from
+                .split_whitespace()
+                .map(normalize_word)
+                .filter(|w| !w.is_empty())
+                .collect();
+            if words.is_empty() {
+                None
+            } else {
+                Some((words, to.trim()))
+            }
+        })
+        .collect();
+
+    if rules.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+
+    rules.sort_by_key(|rule| std::cmp::Reverse(rule.0.len()));
+
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+
+    while i < words.len() {
+        let mut matched = false;
+
+        for (trigger, to) in &rules {
+            let n = trigger.len();
+            if i + n > words.len() {
+                continue;
+            }
+            let candidate = &words[i..i + n];
+            let is_match = candidate
+                .iter()
+                .zip(trigger.iter())
+                .all(|(word, expected)| normalize_word(word) == *expected);
+
+            if is_match {
+                let (prefix, _, _) = split_word_punctuation(candidate[0]);
+                let (_, _, suffix) = split_word_punctuation(candidate[n - 1]);
+                out.push(format!("{}{}{}", prefix, to, suffix));
+                i += n;
+                matched = true;
+                break;
+            }
+        }
+
+        if !matched {
+            out.push(words[i].to_string());
+            i += 1;
+        }
+    }
+
+    MULTI_SPACE_PATTERN
+        .replace_all(&out.join(" "), " ")
+        .trim()
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,6 +462,16 @@ mod tests {
         assert_eq!(extract_punctuation("hello"), ("", ""));
         assert_eq!(extract_punctuation("!hello?"), ("!", "?"));
         assert_eq!(extract_punctuation("...hello..."), ("...", "..."));
+    }
+
+    #[test]
+    fn test_extract_punctuation_non_ascii() {
+        // Multi-byte quotes/punctuation must not panic or split a character.
+        assert_eq!(extract_punctuation("„Hallo\""), ("„", "\""));
+        assert_eq!(extract_punctuation("«bonjour»"), ("«", "»"));
+        assert_eq!(extract_punctuation("。你好！"), ("。", "！"));
+        assert_eq!(extract_punctuation("¡hola!"), ("¡", "!"));
+        assert_eq!(extract_punctuation("„…"), ("„…", "„…"));
     }
 
     #[test]
@@ -556,6 +676,69 @@ mod tests {
             !result.contains("GPT-44"),
             "got double-counted result: {}",
             result
+        );
+    }
+
+    #[test]
+    fn test_replacements_are_case_insensitive_whole_words() {
+        let rules = [("github", "GitHub")];
+        assert_eq!(
+            apply_replacements("push to github, not concatenate", rules),
+            "push to GitHub, not concatenate"
+        );
+        assert_eq!(
+            apply_replacements("GITHUB is great", rules),
+            "GitHub is great"
+        );
+    }
+
+    #[test]
+    fn test_replacements_longest_phrase_wins() {
+        let rules = [
+            ("signature", "sig"),
+            ("my signature", "Best regards, Arbind"),
+        ];
+        assert_eq!(
+            apply_replacements("add my signature here", rules),
+            "add Best regards, Arbind here"
+        );
+    }
+
+    #[test]
+    fn test_replacements_snippet_with_punctuation() {
+        let rules = [("address here", "42 MG Road, Bengaluru")];
+        assert_eq!(
+            apply_replacements("my address here, thanks", rules),
+            "my 42 MG Road, Bengaluru, thanks"
+        );
+    }
+
+    #[test]
+    fn test_replacements_indic_and_combining_marks() {
+        let rules = [("वीकीपर", "Voicr")];
+        assert_eq!(apply_replacements("वीकीपर अच्छा है", rules), "Voicr अच्छा है");
+    }
+
+    #[test]
+    fn test_replacements_adjacent_occurrences() {
+        let rules = [("x", "y")];
+        assert_eq!(apply_replacements("x x x", rules), "y y y");
+    }
+
+    #[test]
+    fn test_replacements_empty_rules_leave_text_alone() {
+        assert_eq!(
+            apply_replacements("hello world", std::iter::empty::<(&str, &str)>()),
+            "hello world"
+        );
+    }
+
+    #[test]
+    fn test_replacements_do_not_touch_substrings() {
+        let rules = [("cat", "dog")];
+        assert_eq!(
+            apply_replacements("concatenate the cat", rules),
+            "concatenate the dog"
         );
     }
 }

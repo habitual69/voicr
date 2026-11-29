@@ -13,6 +13,41 @@ pub struct Config {
     pub hotkey: HotkeyConfig,
     pub cloud: CloudConfig,
     pub web: WebConfig,
+    pub tray: TrayConfig,
+    pub float: FloatConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrayConfig {
+    /// Show the status icon in the system tray / menu bar.
+    pub enabled: bool,
+}
+
+impl Default for TrayConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FloatConfig {
+    /// Show the draggable always-on-top status badge on the desktop.
+    pub enabled: bool,
+    /// Last top-left position; `None` means "place bottom-right at startup".
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+}
+
+impl Default for FloatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            x: None,
+            y: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,19 +68,14 @@ impl Default for WebConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CloudProvider {
+    #[default]
     Groq,
     OpenAI,
     SarvamAI,
     Custom,
-}
-
-impl Default for CloudProvider {
-    fn default() -> Self {
-        CloudProvider::Groq
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +120,27 @@ impl Default for CloudConfig {
 pub struct HotkeyConfig {
     /// Key combo to trigger push-to-talk (e.g. "ctrl+space", "alt+shift+r")
     pub combo: String,
+    /// Extra hold-to-talk combos. Each one switches the active model before
+    /// recording, so one key can be bound per language.
+    pub profiles: Vec<HotkeyProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct HotkeyProfile {
+    /// Key combo, same syntax as `hotkey.combo`.
+    pub combo: String,
+    /// Model id to activate when this combo is pressed.
+    pub model: String,
+}
+
+/// A deterministic whole-word replacement applied after transcription.
+/// `from` is matched case-insensitively; `to` is inserted verbatim.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct Replacement {
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +212,14 @@ pub struct TranscriptionConfig {
     pub word_correction_threshold: f64,
     /// App language code used for filler word selection (default "en")
     pub app_language: String,
+    /// Deterministic phrase replacements and snippet expansions, applied to
+    /// every transcript (local and cloud) after custom-word correction.
+    pub replacements: Vec<Replacement>,
+    /// Detect the spoken language mid-take and switch to the matching
+    /// per-language IndicConformer model when one is downloaded.
+    pub auto_route: bool,
+    /// Minimum language-detector confidence (0.0–1.0) before switching.
+    pub lid_threshold: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +275,7 @@ impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
             combo: "ctrl+space".to_string(),
+            profiles: Vec::new(),
         }
     }
 }
@@ -252,6 +312,9 @@ impl Default for TranscriptionConfig {
             custom_filler_words: None,
             word_correction_threshold: 0.3,
             app_language: "en".to_string(),
+            replacements: Vec::new(),
+            auto_route: false,
+            lid_threshold: 0.6,
         }
     }
 }
@@ -290,12 +353,44 @@ pub fn load_config() -> Result<Config> {
 }
 
 pub fn save_config(config: &Config) -> Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Unique temp name per call so the daemon thread and the web UI thread can
+    // save concurrently without interleaving into the same file.
+    static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     let path = crate::paths::config_file()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let contents = toml::to_string_pretty(config)?;
-    std::fs::write(&path, contents)?;
+
+    // Write to a sibling temp file, fsync, set owner-only permissions, then
+    // rename over the real config. A crash mid-write can no longer truncate the
+    // config, and the API keys it contains are not world-readable.
+    let nonce = SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("toml.{}.{}.tmp", std::process::id(), nonce));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    std::fs::rename(&tmp_path, &path)?;
     Ok(())
 }
 
@@ -303,7 +398,8 @@ pub fn save_config(config: &Config) -> Result<()> {
 ///   model.selected, audio.device, audio.vad_threshold, audio.vad_enabled,
 ///   transcription.language, transcription.translate_to_english,
 ///   transcription.filter_filler_words, transcription.word_correction_threshold,
-///   transcription.app_language, history.enabled, history.limit,
+///   transcription.app_language, transcription.custom_words (comma-separated),
+///   history.enabled, history.limit,
 ///   output.method, output.append_newline, output.append_trailing_space
 pub fn set_config_key(config: &mut Config, key: &str, value: &str) -> Result<()> {
     match key {
@@ -372,6 +468,24 @@ pub fn set_config_key(config: &mut Config, key: &str, value: &str) -> Result<()>
                 .map_err(|_| anyhow::anyhow!("word_correction_threshold must be a float"))?;
         }
         "transcription.app_language" => config.transcription.app_language = value.to_string(),
+        "transcription.custom_words" => {
+            config.transcription.custom_words = value
+                .split(',')
+                .map(str::trim)
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        "transcription.auto_route" => {
+            config.transcription.auto_route = value
+                .parse::<bool>()
+                .map_err(|_| anyhow::anyhow!("auto_route must be true or false"))?;
+        }
+        "transcription.lid_threshold" => {
+            config.transcription.lid_threshold = value
+                .parse::<f32>()
+                .map_err(|_| anyhow::anyhow!("lid_threshold must be a float"))?;
+        }
         "history.enabled" => {
             config.history.enabled = value
                 .parse::<bool>()
@@ -486,7 +600,64 @@ pub fn set_config_key(config: &mut Config, key: &str, value: &str) -> Result<()>
                 .parse::<u16>()
                 .map_err(|_| anyhow::anyhow!("web.port must be a valid port number"))?;
         }
+        "tray.enabled" => {
+            config.tray.enabled = value
+                .parse::<bool>()
+                .map_err(|_| anyhow::anyhow!("tray.enabled must be true or false"))?;
+        }
+        "float.enabled" => {
+            config.float.enabled = value
+                .parse::<bool>()
+                .map_err(|_| anyhow::anyhow!("float.enabled must be true or false"))?;
+        }
+        "float.x" => {
+            config.float.x = Some(
+                value
+                    .parse::<i32>()
+                    .map_err(|_| anyhow::anyhow!("float.x must be an integer"))?,
+            );
+        }
+        "float.y" => {
+            config.float.y = Some(
+                value
+                    .parse::<i32>()
+                    .map_err(|_| anyhow::anyhow!("float.y must be an integer"))?,
+            );
+        }
         _ => anyhow::bail!("Unknown config key: {}", key),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacements_and_profiles_round_trip() {
+        let mut cfg = Config::default();
+        cfg.transcription.replacements.push(Replacement {
+            from: "github".to_string(),
+            to: "GitHub".to_string(),
+        });
+        cfg.hotkey.profiles.push(HotkeyProfile {
+            combo: "ctrl+alt+h".to_string(),
+            model: "indicconformer-120m-hi".to_string(),
+        });
+
+        let toml = toml::to_string(&cfg).unwrap();
+        let back: Config = toml::from_str(&toml).unwrap();
+        assert_eq!(
+            back.transcription.replacements,
+            cfg.transcription.replacements
+        );
+        assert_eq!(back.hotkey.profiles, cfg.hotkey.profiles);
+    }
+
+    #[test]
+    fn old_config_without_new_fields_uses_defaults() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.transcription.replacements.is_empty());
+        assert!(cfg.hotkey.profiles.is_empty());
+    }
 }

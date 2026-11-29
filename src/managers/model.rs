@@ -21,7 +21,15 @@ pub enum EngineType {
     MoonshineStreaming,
     SenseVoice,
     GigaAM,
+    IndicConformer,
+    /// Utility model: VoxLingua107 language detector, not usable as a transcriber.
+    LanguageId,
 }
+
+/// Hidden utility model used by auto language routing.
+pub const LID_MODEL_ID: &str = "voxlingua107-lid";
+pub const LID_BASE_URL: &str =
+    "https://huggingface.co/doanhlt/cabin-lid-ecapa-voxlingua107-onnx/resolve/main";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
@@ -90,11 +98,68 @@ impl ModelManager {
         .collect();
 
         available_models.insert(
+            "tiny".to_string(),
+            ModelInfo {
+                id: "tiny".to_string(),
+                name: "Whisper Tiny".to_string(),
+                description:
+                    "Multilingual, fastest CPU. Low accuracy for Indian languages; use Small."
+                        .to_string(),
+                filename: "ggml-tiny.bin".to_string(),
+                url: Some(
+                    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin"
+                        .to_string(),
+                ),
+                size_mb: 75,
+                is_downloaded: false,
+                is_downloading: false,
+                partial_size: 0,
+                is_directory: false,
+                engine_type: EngineType::Whisper,
+                accuracy_score: 0.55,
+                speed_score: 0.90,
+                supports_translation: true,
+                is_recommended: false,
+                supported_languages: whisper_languages.clone(),
+                is_custom: false,
+            },
+        );
+
+        available_models.insert(
+            "base".to_string(),
+            ModelInfo {
+                id: "base".to_string(),
+                name: "Whisper Base".to_string(),
+                description:
+                    "Multilingual, low RAM. Hindi may use Urdu script; use Small for Indian languages."
+                        .to_string(),
+                filename: "ggml-base.bin".to_string(),
+                url: Some(
+                    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
+                        .to_string(),
+                ),
+                size_mb: 142,
+                is_downloaded: false,
+                is_downloading: false,
+                partial_size: 0,
+                is_directory: false,
+                engine_type: EngineType::Whisper,
+                accuracy_score: 0.65,
+                speed_score: 0.80,
+                supports_translation: true,
+                is_recommended: false,
+                supported_languages: whisper_languages.clone(),
+                is_custom: false,
+            },
+        );
+
+        available_models.insert(
             "small".to_string(),
             ModelInfo {
                 id: "small".to_string(),
                 name: "Whisper Small".to_string(),
-                description: "Fast and fairly accurate.".to_string(),
+                description: "Multilingual. Recommended CPU model for Hindi and Indian languages."
+                    .to_string(),
                 filename: "ggml-small.bin".to_string(),
                 url: Some("https://blob.handy.computer/ggml-small.bin".to_string()),
                 size_mb: 487,
@@ -282,6 +347,73 @@ impl ModelManager {
             },
         );
 
+        // Moonshine V2 Tiny multilingual models. All are CPU-only ONNX models
+        // (roughly 106–144 MB on disk), so they run comfortably on a machine
+        // with 8 GB of RAM and no GPU.
+        insert_moonshine_tiny(
+            &mut available_models,
+            "moonshine-tiny",
+            "Moonshine Tiny (EN)",
+            "English. CPU-only, ultra-low RAM.",
+            "tiny",
+            106,
+            "en",
+        );
+        insert_moonshine_tiny(
+            &mut available_models,
+            "moonshine-tiny-ar",
+            "Moonshine Tiny (AR)",
+            "Arabic. CPU-only, ultra-low RAM.",
+            "tiny-ar",
+            144,
+            "ar",
+        );
+        insert_moonshine_tiny(
+            &mut available_models,
+            "moonshine-tiny-zh",
+            "Moonshine Tiny (ZH)",
+            "Chinese. CPU-only, ultra-low RAM.",
+            "tiny-zh",
+            144,
+            "zh",
+        );
+        insert_moonshine_tiny(
+            &mut available_models,
+            "moonshine-tiny-ja",
+            "Moonshine Tiny (JA)",
+            "Japanese. CPU-only, ultra-low RAM.",
+            "tiny-ja",
+            144,
+            "ja",
+        );
+        insert_moonshine_tiny(
+            &mut available_models,
+            "moonshine-tiny-ko",
+            "Moonshine Tiny (KO)",
+            "Korean. CPU-only, ultra-low RAM.",
+            "tiny-ko",
+            144,
+            "ko",
+        );
+        insert_moonshine_tiny(
+            &mut available_models,
+            "moonshine-tiny-uk",
+            "Moonshine Tiny (UK)",
+            "Ukrainian. CPU-only, ultra-low RAM.",
+            "tiny-uk",
+            144,
+            "uk",
+        );
+        insert_moonshine_tiny(
+            &mut available_models,
+            "moonshine-tiny-vi",
+            "Moonshine Tiny (VI)",
+            "Vietnamese. CPU-only, ultra-low RAM.",
+            "tiny-vi",
+            144,
+            "vi",
+        );
+
         available_models.insert(
             "moonshine-tiny-streaming-en".to_string(),
             ModelInfo {
@@ -410,6 +542,24 @@ impl ModelManager {
             },
         );
 
+        // IndicConformer 120M: fast CPU-only CTC models for Indian languages.
+        insert_indic_conformer(&mut available_models, "as", "Assamese");
+        insert_indic_conformer(&mut available_models, "bn", "Bengali");
+        insert_indic_conformer(&mut available_models, "gu", "Gujarati");
+        insert_indic_conformer(&mut available_models, "hi", "Hindi");
+        insert_indic_conformer(&mut available_models, "kn", "Kannada");
+        insert_indic_conformer(&mut available_models, "ml", "Malayalam");
+        insert_indic_conformer(&mut available_models, "mr", "Marathi");
+        insert_indic_conformer(&mut available_models, "or", "Odia");
+        insert_indic_conformer(&mut available_models, "pa", "Punjabi");
+        insert_indic_conformer(&mut available_models, "ta", "Tamil");
+        insert_indic_conformer(&mut available_models, "te", "Telugu");
+        insert_indic_conformer(&mut available_models, "ur", "Urdu");
+
+        // Language detector used by auto-routing. Hidden from the transcription
+        // model gallery but downloadable from the Transcription settings card.
+        insert_language_detector(&mut available_models);
+
         // Auto-discover custom Whisper .bin files
         if let Err(e) = Self::discover_custom_whisper_models(&models_dir, &mut available_models) {
             warn!("Failed to discover custom models: {}", e);
@@ -432,9 +582,26 @@ impl ModelManager {
 
     pub fn get_available_models(&self) -> Vec<ModelInfo> {
         let models = self.available_models.lock().unwrap();
-        let mut list: Vec<ModelInfo> = models.values().cloned().collect();
+        let mut list: Vec<ModelInfo> = models
+            .values()
+            .filter(|m| m.engine_type != EngineType::LanguageId)
+            .cloned()
+            .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
         list
+    }
+
+    /// The hidden language-detector utility model.
+    pub fn get_lid_model(&self) -> Option<ModelInfo> {
+        self.get_model_info(LID_MODEL_ID)
+    }
+
+    /// True when at least one per-language IndicConformer model is on disk.
+    pub fn has_downloaded_indic_model(&self) -> bool {
+        let models = self.available_models.lock().unwrap();
+        models
+            .values()
+            .any(|m| m.engine_type == EngineType::IndicConformer && m.is_downloaded)
     }
 
     pub fn get_model_info(&self, model_id: &str) -> Option<ModelInfo> {
@@ -452,8 +619,14 @@ impl ModelManager {
 
     pub fn set_active_model(&self, model_id: &str) -> Result<()> {
         let models = self.available_models.lock().unwrap();
-        if !models.contains_key(model_id) {
-            anyhow::bail!("Model not found: {}", model_id);
+        let model = models
+            .get(model_id)
+            .ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
+        if model.engine_type == EngineType::LanguageId {
+            anyhow::bail!(
+                "{} is a language detector and cannot be used as a transcription model",
+                model_id
+            );
         }
         drop(models);
 
@@ -472,10 +645,10 @@ impl ModelManager {
         for model in models.values_mut() {
             if model.is_directory {
                 let model_path = self.models_dir.join(&model.filename);
-                let partial_path = self.models_dir.join(format!("{}.partial", &model.filename));
+                let partial_path = self.models_dir.join(format!("{}.partial", model.filename));
                 let extracting_path = self
                     .models_dir
-                    .join(format!("{}.extracting", &model.filename));
+                    .join(format!("{}.extracting", model.filename));
 
                 // Clean up stale .extracting directories
                 if extracting_path.exists() {
@@ -495,7 +668,7 @@ impl ModelManager {
                 };
             } else {
                 let model_path = self.models_dir.join(&model.filename);
-                let partial_path = self.models_dir.join(format!("{}.partial", &model.filename));
+                let partial_path = self.models_dir.join(format!("{}.partial", model.filename));
 
                 model.is_downloaded = model_path.exists();
                 model.partial_size = if partial_path.exists() {
@@ -538,10 +711,10 @@ impl ModelManager {
             }
         }
 
-        // Fall back to first downloaded model
+        // Fall back to first downloaded transcription model
         let first_downloaded = models
             .values()
-            .find(|m| m.is_downloaded)
+            .find(|m| m.is_downloaded && m.engine_type != EngineType::LanguageId)
             .map(|m| m.id.clone());
 
         drop(models);
@@ -682,6 +855,233 @@ impl ModelManager {
         result
     }
 
+    /// Download a Moonshine model split across several files (ONNX encoder /
+    /// decoder pair plus the tokenizer JSON) into a single model directory.
+    ///
+    /// Hugging Face does not offer a per-variant archive, so the files are
+    /// fetched individually. Everything is staged in `<name>.partial` and only
+    /// renamed into place once all files have arrived.
+    /// Download one file with progress reporting. The caller retries on error.
+    #[allow(clippy::too_many_arguments)]
+    async fn download_one_file(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        name: &str,
+        path: &Path,
+        cancel_flag: &AtomicBool,
+        downloaded: &mut u64,
+        total: u64,
+        model_id: &str,
+    ) -> Result<()> {
+        let response = client.get(url).send().await?;
+        if !response.status().is_success() {
+            anyhow::bail!("Download failed for {}: {}", name, response.status());
+        }
+
+        let mut file = File::create(path)?;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            if cancel_flag.load(Ordering::Relaxed) {
+                anyhow::bail!("Download cancelled");
+            }
+
+            let chunk = chunk?;
+            file.write_all(&chunk)?;
+            *downloaded += chunk.len() as u64;
+
+            if let Some(callback) = &self.progress_cb {
+                callback(DownloadProgress {
+                    model_id: model_id.to_string(),
+                    downloaded: *downloaded,
+                    total,
+                    percentage: if total > 0 {
+                        (*downloaded as f64 / total as f64 * 100.0).min(100.0)
+                    } else {
+                        0.0
+                    },
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn download_file_set(
+        &self,
+        model_id: &str,
+        filename: &str,
+        files: Vec<(String, String)>,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(60))
+            .timeout(std::time::Duration::from_secs(1800))
+            .http1_only()
+            .build()?;
+        let final_dir = self.models_dir.join(filename);
+        let temp_dir = self.models_dir.join(format!("{}.partial", filename));
+
+        if temp_dir.exists() {
+            fs::remove_dir_all(&temp_dir)?;
+        }
+        fs::create_dir_all(&temp_dir)?;
+
+        // Best-effort total so the web UI can show a percentage.
+        let mut total = 0u64;
+        for (_, url) in &files {
+            if let Ok(response) = client.head(url.as_str()).send().await {
+                if let Some(length) = response.content_length() {
+                    total += length;
+                }
+            }
+        }
+        if total == 0 {
+            // HEAD can fail or omit a length; fall back to the catalog size so
+            // the progress bar still moves.
+            total = self
+                .get_model_info(model_id)
+                .map(|info| info.size_mb * 1024 * 1024)
+                .unwrap_or(0);
+        }
+
+        const MAX_ATTEMPTS: usize = 3;
+        let result = async {
+            let mut downloaded = 0u64;
+            for (name, url) in &files {
+                let path = temp_dir.join(name.as_str());
+                let mut last_error: Option<anyhow::Error> = None;
+                let mut succeeded = false;
+
+                for attempt in 1..=MAX_ATTEMPTS {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        anyhow::bail!("Download cancelled");
+                    }
+
+                    let before = downloaded;
+                    match self
+                        .download_one_file(
+                            &client,
+                            url,
+                            name,
+                            &path,
+                            &cancel_flag,
+                            &mut downloaded,
+                            total,
+                            model_id,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            succeeded = true;
+                            break;
+                        }
+                        Err(error) => {
+                            downloaded = before;
+                            let _ = fs::remove_file(&path);
+                            let message = error.to_string();
+                            last_error = Some(error);
+                            if attempt < MAX_ATTEMPTS {
+                                warn!(
+                                    "Download attempt {} for {} failed: {}",
+                                    attempt, name, message
+                                );
+                                tokio::time::sleep(std::time::Duration::from_secs(
+                                    2 * attempt as u64,
+                                ))
+                                .await;
+                            }
+                        }
+                    }
+                }
+
+                if !succeeded {
+                    return Err(last_error
+                        .unwrap_or_else(|| anyhow::anyhow!("Download failed for {}", name)));
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        match result {
+            Ok(()) => {
+                if final_dir.exists() {
+                    fs::remove_dir_all(&final_dir)?;
+                }
+                fs::rename(&temp_dir, &final_dir)?;
+                info!("Successfully downloaded model: {}", model_id);
+                Ok(())
+            }
+            Err(error) => {
+                let _ = fs::remove_dir_all(&temp_dir);
+                Err(error)
+            }
+        }
+    }
+
+    async fn download_moonshine_files(
+        &self,
+        model_id: &str,
+        base_url: &str,
+        filename: &str,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let base_url = base_url.trim_end_matches('/');
+        let tokenizer_url = format!(
+            "https://huggingface.co/moonshine-ai/{}/resolve/main/tokenizer.json",
+            model_id
+        );
+        let files = vec![
+            (
+                "encoder_model.onnx".to_string(),
+                format!("{}/encoder_model.onnx", base_url),
+            ),
+            (
+                "decoder_model_merged.onnx".to_string(),
+                format!("{}/decoder_model_merged.onnx", base_url),
+            ),
+            ("tokenizer.json".to_string(), tokenizer_url),
+        ];
+        self.download_file_set(model_id, filename, files, cancel_flag)
+            .await
+    }
+
+    async fn download_indicconformer_files(
+        &self,
+        model_id: &str,
+        base_url: &str,
+        filename: &str,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let base_url = base_url.trim_end_matches('/');
+        let files = vec![
+            ("model.onnx".to_string(), format!("{}/model.onnx", base_url)),
+            ("vocab.json".to_string(), format!("{}/vocab.json", base_url)),
+        ];
+        self.download_file_set(model_id, filename, files, cancel_flag)
+            .await
+    }
+
+    async fn download_lid_files(
+        &self,
+        model_id: &str,
+        base_url: &str,
+        filename: &str,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let base_url = base_url.trim_end_matches('/');
+        let files = vec![
+            (
+                "ecapa.int8pc.onnx".to_string(),
+                format!("{}/ecapa.int8pc.onnx", base_url),
+            ),
+            ("labels.txt".to_string(), format!("{}/labels.txt", base_url)),
+        ];
+        self.download_file_set(model_id, filename, files, cancel_flag)
+            .await
+    }
+
     async fn do_download(
         &self,
         model_id: &str,
@@ -690,6 +1090,22 @@ impl ModelManager {
         is_directory: bool,
         cancel_flag: Arc<AtomicBool>,
     ) -> Result<()> {
+        if let Some(base_url) = url.strip_prefix("hf-dir:") {
+            return self
+                .download_moonshine_files(model_id, base_url, filename, cancel_flag.clone())
+                .await;
+        }
+        if let Some(base_url) = url.strip_prefix("hf-ctc:") {
+            return self
+                .download_indicconformer_files(model_id, base_url, filename, cancel_flag.clone())
+                .await;
+        }
+        if let Some(base_url) = url.strip_prefix("hf-lid:") {
+            return self
+                .download_lid_files(model_id, base_url, filename, cancel_flag.clone())
+                .await;
+        }
+
         let client = reqwest::Client::new();
         let response = client.get(url).send().await?;
 
@@ -886,4 +1302,108 @@ impl ModelManager {
     pub fn vad_model_path(&self) -> PathBuf {
         self.models_dir.join("silero_vad_v4.onnx")
     }
+}
+
+/// Insert one of the CPU-only Moonshine V2 Tiny models. The ONNX pair and the
+/// tokenizer are downloaded from Hugging Face into a single model directory by
+/// the `hf-dir:` download path.
+fn insert_moonshine_tiny(
+    models: &mut HashMap<String, ModelInfo>,
+    id: &str,
+    name: &str,
+    description: &str,
+    hf_variant: &str,
+    size_mb: u64,
+    language: &str,
+) {
+    models.insert(
+        id.to_string(),
+        ModelInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: description.to_string(),
+            filename: id.to_string(),
+            url: Some(format!(
+                "hf-dir:https://huggingface.co/moonshine-ai/moonshine/resolve/main/onnx/merged/{}/float",
+                hf_variant
+            )),
+            size_mb,
+            is_downloaded: false,
+            is_downloading: false,
+            partial_size: 0,
+            is_directory: true,
+            engine_type: EngineType::Moonshine,
+            accuracy_score: 0.60,
+            speed_score: 0.90,
+            supports_translation: false,
+            is_recommended: false,
+            supported_languages: vec![language.to_string()],
+            is_custom: false,
+        },
+    );
+}
+
+/// Insert the hidden VoxLingua107 language detector used by auto-routing.
+fn insert_language_detector(models: &mut HashMap<String, ModelInfo>) {
+    models.insert(
+        LID_MODEL_ID.to_string(),
+        ModelInfo {
+            id: LID_MODEL_ID.to_string(),
+            name: "VoxLingua107 Language Detector".to_string(),
+            description:
+                "ECAPA-TDNN spoken-language detector, 107 languages (~22 MB). Used by auto language routing."
+                    .to_string(),
+            filename: LID_MODEL_ID.to_string(),
+            url: Some(format!("hf-lid:{}", LID_BASE_URL)),
+            size_mb: 22,
+            is_downloaded: false,
+            is_downloading: false,
+            partial_size: 0,
+            is_directory: true,
+            engine_type: EngineType::LanguageId,
+            accuracy_score: 0.0,
+            speed_score: 1.0,
+            supports_translation: false,
+            is_recommended: false,
+            supported_languages: vec!["107 languages".to_string()],
+            is_custom: false,
+        },
+    );
+}
+
+/// Insert one of the IndicConformer 120M per-language CTC models.
+fn insert_indic_conformer(
+    models: &mut HashMap<String, ModelInfo>,
+    language_code: &str,
+    language_name: &str,
+) {
+    let id = format!("indicconformer-120m-{}", language_code);
+    models.insert(
+        id.clone(),
+        ModelInfo {
+            id: id.clone(),
+            name: format!("IndicConformer 120M ({})", language_name),
+            description: format!(
+                "{}. Fast CPU-only CTC model (~470 MB).",
+                language_name
+            ),
+            filename: id,
+            url: Some(format!(
+                "hf-ctc:https://huggingface.co/sulabhkatiyar/indicconformer-120m-onnx/resolve/main/{}",
+                language_code
+            )),
+            size_mb: 470,
+            is_downloaded: false,
+            is_downloading: false,
+            partial_size: 0,
+            is_directory: true,
+            engine_type: EngineType::IndicConformer,
+            accuracy_score: 0.88,
+            speed_score: 0.95,
+            supports_translation: false,
+            is_recommended: false,
+            supported_languages: vec![language_code.to_string()],
+            is_custom: false,
+        },
+    );
 }

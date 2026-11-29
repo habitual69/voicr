@@ -2,8 +2,11 @@ use anyhow::Result;
 use hound::{WavSpec, WavWriter};
 use std::path::Path;
 
-/// Save audio samples as a WAV file
-pub async fn save_wav_file<P: AsRef<Path>>(file_path: P, samples: &[f32]) -> Result<()> {
+/// Save audio samples as a WAV file.
+///
+/// Synchronous: history writes happen on the transcription worker thread, not
+/// in an async context.
+pub fn save_wav_file<P: AsRef<Path>>(file_path: P, samples: &[f32]) -> Result<()> {
     let spec = WavSpec {
         channels: 1,
         sample_rate: 16000,
