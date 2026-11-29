@@ -31,8 +31,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, HTCLIENT, HTTRANSPARENT,
     HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN,
     SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    ULW_ALPHA, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    ULW_ALPHA, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 use super::badge::{render_badge, Kind};
@@ -46,6 +46,9 @@ const MENU_SETTINGS: usize = 2;
 const MENU_HIDE: usize = 3;
 const MENU_QUIT: usize = 9;
 const MENU_MODEL_BASE: usize = 100;
+/// Posted after a left click so the popup opens only once the mouse-up has
+/// been fully processed (otherwise the same click can dismiss it).
+const FLOAT_MENU_MESSAGE: u32 = WM_APP + 2;
 
 static CONTEXT: AtomicPtr<FloatRuntime> = AtomicPtr::new(std::ptr::null_mut());
 static MENU_IS_OPEN: AtomicBool = AtomicBool::new(false);
@@ -75,6 +78,7 @@ struct FloatRuntime {
     menu_models: Vec<String>,
     dragging: bool,
     drag_offset: (i32, i32),
+    drag_start: (i32, i32),
     moved: bool,
 }
 
@@ -187,6 +191,7 @@ unsafe fn run(handles: TrayHandles) -> Result<(), String> {
         menu_models: Vec::new(),
         dragging: false,
         drag_offset: (0, 0),
+        drag_start: (0, 0),
         moved: false,
     });
     CONTEXT.store(Box::into_raw(runtime), Ordering::Relaxed);
@@ -221,6 +226,15 @@ unsafe extern "system" fn float_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == FLOAT_MENU_MESSAGE {
+        if !MENU_IS_OPEN.load(Ordering::Relaxed) {
+            if let Some(ctx) = CONTEXT.load(Ordering::Relaxed).as_mut() {
+                ctx.show_menu();
+            }
+        }
+        return 0;
+    }
+
     match msg {
         WM_TIMER => {
             if wparam == TIMER_ID && !MENU_IS_OPEN.load(Ordering::Relaxed) {
@@ -356,6 +370,7 @@ impl FloatRuntime {
         let mut rect: RECT = zeroed();
         GetWindowRect(self.hwnd, &mut rect);
         self.drag_offset = (point.x - rect.left, point.y - rect.top);
+        self.drag_start = (self.x, self.y);
         self.dragging = true;
         self.moved = false;
         SetCapture(self.hwnd);
@@ -369,7 +384,7 @@ impl FloatRuntime {
         GetCursorPos(&mut point);
         let x = point.x - self.drag_offset.0;
         let y = point.y - self.drag_offset.1;
-        if (x - self.x).abs() > 3 || (y - self.y).abs() > 3 {
+        if (x - self.drag_start.0).abs() > 6 || (y - self.drag_start.1).abs() > 6 {
             self.moved = true;
         }
         self.x = x;
@@ -404,8 +419,10 @@ impl FloatRuntime {
                 warn!("Could not save floating-icon position: {}", e);
             }
         } else {
-            // A plain click opens the quick menu.
-            self.show_menu();
+            // A plain click opens the quick menu. Defer it until the mouse-up
+            // has been fully processed, otherwise the same click can dismiss
+            // the popup immediately.
+            PostMessageW(self.hwnd, FLOAT_MENU_MESSAGE, 0, 0);
         }
     }
 
