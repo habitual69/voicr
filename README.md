@@ -24,7 +24,7 @@ No GUI. Runs entirely on your machine — or via Groq, OpenAI, Sarvam, or a cust
 
 ## Why voicr?
 
-Most voice-to-text tools on the market are either a polished but closed, cloud-only, subscription product ([Wispr Flow](https://wisprflow.ai)), or an open, hybrid local/cloud tool wrapped in a full Electron desktop app ([OpenWhispr](https://github.com/OpenWhispr/openwhispr)). voicr takes a different shape entirely: **no GUI app at all**. It's a single static binary that runs as a background daemon — no Electron, no menu bar icon, no window to manage.
+Most voice-to-text tools on the market are either a polished but closed, cloud-only, subscription product ([Wispr Flow](https://wisprflow.ai)), or an open, hybrid local/cloud tool wrapped in a full Electron desktop app ([OpenWhispr](https://github.com/OpenWhispr/openwhispr)). voicr takes a different shape entirely: **headless by default**. It's a single static binary that runs as a background daemon — no Electron, no main window to manage. On Windows you can optionally show a native tray icon and a draggable floating status badge; on every platform a small local Web UI is there when you need it.
 
 It's built by a developer, for developers who want a tool that gets out of the way. Set it up once — pick a local model or a cloud provider (Groq, OpenAI, Sarvam, or your own OpenAI-compatible endpoint) — and forget it exists. From then on it's just a hotkey: hold it, talk, release, and the words land wherever your cursor already is — terminal, editor, browser, anywhere.
 
@@ -49,7 +49,9 @@ Run **fully offline** with a local model, or add `--cloud` to route transcriptio
 - **Auto language routing** — an optional VoxLingua107 ECAPA detector listens ~1.5 s into the take and switches to the matching IndicConformer model while you keep speaking
 - **Vocabulary & snippets** — deterministic whole-word replacements such as `github => GitHub` or canned signature expansions, applied to local and cloud transcripts
 - **Daemon mode** — persistent background process, scriptable over a Unix socket with newline-delimited JSON
-- **Local Web UI** — built-in token-protected configuration dashboard (`http://127.0.0.1:7898`): a dark, console-style dashboard covering every setting — switch models, tune VAD/hotkey/language, pick audio devices, and configure cloud providers
+- **Local Web UI** — token-protected dashboard (`http://127.0.0.1:7898`) with grouped categories and an Overview page showing live daemon state, loaded/default models, hotkeys, profiles, and routing status; per-language profile editor, vocabulary/snippet editor, detector download, and automatic restart when a setting needs one
+- **Per-take model routing** — profile and auto-routing choices apply to the current take only; the global hotkey always returns to your default model
+- **No clipped words or stray spaces** — the microphone stays warm with a 300 ms pre-roll and a tail flush; on Windows/macOS the trigger key is swallowed instead of typing into the focused app
 - **Multiple engines** — Parakeet, Moonshine (streaming), SenseVoice, GigaAM, IndicConformer, Whisper (including custom `.bin` auto-discovery)
 - **Multi-provider Cloud mode** — route transcription through **Groq**, **OpenAI**, **Sarvam AI**, or any custom OpenAI-compatible endpoint with dynamic model fetching
 - **Auto-start on login** — single-command or one-click toggle to automatically start voicr when logging into your desktop
@@ -58,6 +60,17 @@ Run **fully offline** with a local model, or add `--cloud` to route transcriptio
 - **Transcription history** — SQLite-backed log with search, export, and retention policies
 - **Fully offline option** — local inference, no API keys, no telemetry
 - **Single binary** — one file, no runtime dependencies, works on Linux / macOS / Windows
+
+---
+
+## What's new
+
+- **Redesigned Web UI** — grouped sidebar, an Overview dashboard with live daemon state, consistent section labels, and automatic save → restart → reload when a setting needs a fresh process.
+- **Per-language hotkeys** — bind a shortcut per model. Profile takes are per-take, so a profile no longer changes the model used by the default `Ctrl+Space`.
+- **Auto language routing** — a VoxLingua107 detector listens ~1.5 s into the take and switches to a downloaded IndicConformer model while you keep speaking; low-confidence takes keep the current model.
+- **Vocabulary & snippets** — deterministic whole-word replacements (`github => GitHub`, canned signatures) applied to local and cloud output, plus fuzzy custom words.
+- **Desktop status icons (Windows)** — a tray icon and a draggable floating badge with animated idle/recording/transcribing states and a shared quick menu.
+- **Cleaner audio** — warm microphone with a 300 ms pre-roll and tail flush; on Windows/macOS the hotkey trigger key is suppressed so `Ctrl+Space` no longer inserts spaces while you talk.
 
 ---
 
@@ -146,7 +159,81 @@ voicr
 voicr daemon &
 voicr send toggle        # start recording
 voicr send toggle        # stop and transcribe
+
+# 4. Open the Web UI printed at daemon startup
+#    http://127.0.0.1:7898/?token=...
 ```
+
+On Windows the daemon also shows a tray icon and a floating desktop badge by default. Right-click either for Start/Stop, model switching, settings, and quit; drag the floating badge anywhere and its position is remembered. Both can be turned off under **System → Desktop icons**.
+
+> On Windows/macOS, holding `Ctrl+Space` no longer types spaces into the focused app: the trigger key is swallowed by the hotkey listener.
+
+---
+
+## Guides
+
+### Desktop status icons (Windows)
+
+The daemon starts both desktop helpers by default. Enable or disable each under **System → Desktop icons** (saving restarts the daemon automatically).
+
+**Tray icon** — in the notification area (Windows 11 may hide new icons in the overflow; pin it to keep it visible):
+- double-click → open the Web UI
+- right-click → Start/Stop, Model submenu, Open settings, Quit voicr
+
+**Floating badge** — an always-on-top circle you can place anywhere:
+- green pulse = idle · red pulse = recording · blue spinner = transcribing · amber = model loading
+- drag with the left mouse button to move it; the position is saved to `[float] x/y`
+- left-click or right-click (without dragging) → quick menu
+- **Hide floating icon** in its menu turns it off; re-enable it in System
+- clicks outside the circle pass through to whatever is underneath
+
+Both helpers are currently Windows-only; Linux and macOS use the Web UI.
+
+### Per-language hotkeys
+
+1. Open the Web UI → **Hotkey**.
+2. Under **Per-language profiles**, click **+ Add profile**.
+3. Click the shortcut box and press the keys you want to hold (for example `Ctrl+Alt+H`), then pick the model (for example `indicconformer-120m-hi`).
+4. Press **Save**. The daemon restarts automatically.
+
+Hold the profile combo to record with that model. The choice is per-take: the next global `Ctrl+Space` take returns to your default model. A profile cannot reuse the global combo; duplicates are ignored with a warning.
+
+### Vocabulary & snippets
+
+Open **Transcription → Whole-word replacements** and add one rule per line:
+
+```text
+github => GitHub
+voicr => Voicr
+my signature => Best regards, Arbind
+```
+
+Matching is case-insensitive and whole-word; longer phrases win over shorter ones, and punctuation around a match is preserved. Rules run on local and cloud transcripts alike. **Fuzzy custom words** in the same card help the recognizer pick near-misses (`Voicr`, `IndicConformer`, `Parakeet`).
+
+### Auto language routing
+
+1. Open **Transcription → Auto language detection**.
+2. Click **Download (22 MB)** to fetch the VoxLingua107 ECAPA detector (one time).
+3. Enable **Auto language detection**, set **Minimum confidence** (default `0.6`), and press **Save**.
+4. Download the per-language IndicConformer models you want it to route to.
+
+About 1.5 s into a take the detector runs. If the confidence clears the threshold and the matching `indicconformer-120m-<code>` model is downloaded, it switches while you keep speaking. The switch is per-take; your default model is unchanged. Low confidence leaves the current model alone.
+
+Caveats: closely related languages (Hindi/Urdu/Nepali, Assamese/Bengali) and very short clips can be confused, and VoxLingua107 has no Odia label. Use per-language hotkeys where precision matters.
+
+You can check a file directly (download the detector first):
+
+```bash
+voicr lid --file recording.wav
+```
+
+The detector is a utility model, not a transcriber — it does not appear in `voicr model list` and cannot be selected as the active model.
+
+### Automatic restarts and reloads
+
+Saving a setting that needs a fresh process (hotkey combo/profiles, Web UI port, tray/float toggles) restarts the daemon automatically. The page waits for the new process, then reloads; a port change moves the page to the new port. The **Restart daemon** button remains as a manual fallback. Saving settings that are read live (VAD, vocabulary, thresholds, output) refreshes the form without a restart.
+
+CLI config changes do not auto-restart a running daemon — run `voicr send shutdown` and start the daemon again, or use the Web UI.
 
 ---
 
@@ -255,12 +342,15 @@ voicr hotkey --no-paste               # print to stdout instead of pasting
 
 ### `voicr lid`
 
-Identify the spoken language in a WAV file with the VoxLingua107 detector
-(download it from the Web UI first).
+Identify the spoken language in a WAV file with the VoxLingua107 detector.
+
+Download the detector once from the Web UI (**Transcription → Auto language detection → Download**), then:
 
 ```bash
 voicr lid --file recording.wav        # prints the top languages and confidence
 ```
+
+The detector is a utility model, not a transcriber; it is hidden from `voicr model list` and cannot be selected with `voicr model set`.
 
 ### `voicr model`
 
@@ -466,8 +556,9 @@ append_trailing_space = false
 [hotkey]
 combo = "ctrl+space"            # global hotkey combo
 
-# Extra hold-to-talk combos. Pressing one selects its model before recording,
-# so each language can get its own key. Requires a daemon restart.
+# Extra hold-to-talk combos. Pressing one records with that model for the
+# current take only; the global combo keeps the default model.
+# The Web UI applies profile changes by restarting the daemon automatically.
 [[hotkey.profiles]]
 combo = "ctrl+alt+h"
 model = "indicconformer-120m-hi"
@@ -482,7 +573,8 @@ enabled = true                  # animated status icon + quick menu (Windows)
 
 [float]
 enabled = true                  # draggable always-on-top status badge (Windows)
-                                # x/y are saved automatically when you drag it
+# x = 1632                      # saved automatically when you drag the badge
+# y = 802
 
 [web]
 enabled = true                  # serve the local config UI
@@ -524,7 +616,19 @@ voicr config set history.retention 2weeks
 # Enable cloud mode permanently
 voicr config set cloud.groq_api_key YOUR_KEY
 voicr config set cloud.enabled true
+
+# Auto language routing (download the detector in the Web UI first)
+voicr config set transcription.auto_route true
+voicr config set transcription.lid_threshold 0.6
+
+# Desktop status icons (Windows; restart the daemon after CLI changes)
+voicr config set tray.enabled false
+voicr config set float.enabled false
+
+# Replacements and profiles are arrays; edit them in the Web UI or config.toml.
 ```
+
+> Changes made with `voicr config set` are written to disk but a running daemon keeps its in-memory config. Restart it with `voicr send shutdown` and start it again — or use the Web UI, which restarts automatically when needed.
 
 ---
 
