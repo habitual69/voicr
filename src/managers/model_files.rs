@@ -16,6 +16,8 @@ pub const INDIC_CONFORMER_URL: &str =
     "https://huggingface.co/sulabhkatiyar/indicconformer-120m-onnx/resolve/01100e23cb01687e8f47e2b1534044ad77fa98f5";
 pub const LID_URL: &str =
     "https://huggingface.co/doanhlt/cabin-lid-ecapa-voxlingua107-onnx/resolve/44f3fb4facf01d97d1c3342807eaf15150b271d2";
+pub const TINYASR_URL: &str =
+    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models";
 pub const VAD_URL: &str = "https://blob.handy.computer/silero_vad_v4.onnx";
 
 /// The tokenizer of each Moonshine Tiny model lives in its own repository.
@@ -102,6 +104,47 @@ const CHECKSUMS: &[(&str, &str)] = &[
     ("/ta/model.onnx", "5770cfa60b7c528cb51c1c863e07ee2e3f47d66005ffb587399caea3f6338cad"),
     ("/te/model.onnx", "5111ab6228bc42abbf62d92c37574bbf5f3c3a39f15426131792e4f61f7171e5"),
     ("/ur/model.onnx", "4b110ae0a306412f20b60ad9a318dd58ba8cf7ca9aec7a01f75deaa00d8f55b9"),
+    // TinyASR
+    ("/am.tzf.gz", "51a75b6df8bdc1b1d220015c5a9849499dfe63b8e1c59b7e9d4fa5777f6bb827"),
+    ("/ar.tzf.gz", "ab77dcb6a17fd2b4b0d0ecf1534f6b1147ab28dbabcd6e5a4c4340bdd5eeb4e3"),
+    ("/be.tzf.gz", "550c75a2e67f7d9a8f9a294a30d174ea3d4e6823035ce7905581f034c406f744"),
+    ("/bg-sr-hr-bs-sl-mk.tzf.gz", "5a0818f88129b4ca15a6e5684901329a056661d9b8b8025d69ac8bb242d9d189"),
+    ("/bn.tzf.gz", "acf676cdf33b97072f83224a5af7af105f1a4d86d7e448b6a4afc5d387cba791"),
+    ("/el.tzf.gz", "d3f8672c1908d2bcc34c92ee33b32ea89deea0c0e94559b923d5b4a7f3cc2361"),
+    ("/en-es-it-pt.tzf.gz", "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20"),
+    ("/en-fa.tzf.gz", "026ec5da9f9eede7619f2c18e1fe2766a389dd6368f998572d2edc7cb9e36411"),
+    ("/en-km.tzf.gz", "3c967ecf85208ef859f8610084df306b844f01a82f072aeda1413f960774d590"),
+    ("/en-ru-uk.tzf.gz", "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53"),
+    ("/fa.tzf.gz", "88dce8f9af55e337f325834222808017fe5764a35e5a8ac52375b4779808e71f"),
+    ("/fr-de.tzf.gz", "bad824503ae2250abab9004e36e863746e540209e01200a2294314e185a6b226"),
+    ("/gu-bn-pa-si-or-as.tzf.gz", "5199fb8981ed019731d7baa1b078043607814b9c10ee76f0ef741a4583d9c83d"),
+    ("/he.tzf.gz", "dcda824d137c690816796803af6dfccaab82beb3a1d9387e446803b12aa2d365"),
+    ("/hi-mr-ur.tzf.gz", "e3e961db0dfb0fc7508b70015280a1e7aae97d5a458840ca08b7d475e59a94ed"),
+    ("/hu-fi-et.tzf.gz", "1a9748a89206e1dd0d34111d36e9c26e6ce81118da9258287601adcaaebca353"),
+    ("/id-ms.tzf.gz", "5f4dc3a9a59b4ffbac3dfcef3cbd487c1859cb3967f38c1400e7a85230ae7eac"),
+    ("/ja.tzf.gz", "a45ae9ceefd835f445129186d305162ee40a2c7603b2c8bd762e4a51cbb303d7"),
+    ("/ka-hy.tzf.gz", "28977ea8f4dae34968e1bc8f717dc8c34773fdbad97e5991c4fa369e22e5d73b"),
+    ("/kk-ky.tzf.gz", "9af0bc3bb49824d7c5e02a9f81118b19d5d8984af75479a8ab18e8e0ccc7bd12"),
+    ("/ko.tzf.gz", "90628502ceb88b0d06f7d47a0d01f2a2c5be7ff5df940050c8a58837396a24f0"),
+    ("/ku.tzf.gz", "142e1985f19571e75761fecd7d40d27d67f6c21090e4245cdebbb28205b08ae8"),
+    ("/lt-lv.tzf.gz", "908d833e27a77289c20ff114b9567e45836d33eb7b79af037df649906b7d6991"),
+    ("/mn.tzf.gz", "4ad0c074a4996f2e7de27a96504b5967fb53dc218b1c701c7c7b34d87f50f295"),
+    ("/my.tzf.gz", "d0deec7b8c745e5f66424c3b98e745d300b0c5f881372a040216dfcbdffda7ce"),
+    ("/nl-sv-no-da-is-af.tzf.gz", "f3953e13b986071c11fc333ae6d9ca973fc0a67e9364fb5203e4ac7082e8d234"),
+    ("/pl-cs-sk.tzf.gz", "66ecf9a7b787e9dc77e8b1eb56357e38f309101ea8c531825b34961f8da891fd"),
+    ("/ro-sq.tzf.gz", "3ded1e7a2330cf38ebabbf1521d90f91ab6f3c32fbf01be009910fc190546d91"),
+    ("/ta-te-kn-ml.tzf.gz", "650a602c38c3472f0edc7aed79419fa059dc1b8887dc2e49e2333503add04853"),
+    ("/tg.tzf.gz", "362f72d70df36b7c7dfeb78b440165d2c3035468dcb39eed0997aa371ebe2f69"),
+    ("/th-lo.tzf.gz", "0293cfe94a3a344c308365e348570427d6436f7bcc737da961d69eedc4c2b7d8"),
+    ("/tk.tzf.gz", "17c8a03f92f6a80f3d20536fea81b685b8fe801f7b2226c767cf0f27fb27c967"),
+    ("/tr-az.tzf.gz", "8c24de3262e4615cb0734a32be7ebf9e48eaddf60d9a9bfd4f95d16bb0691a78"),
+    ("/tt-ba.tzf.gz", "3417ec872ce7cd9fff0935534a01d788d05b66d5c3e1b6c84f2b46d020442052"),
+    ("/uz.tzf.gz", "28593eb4d94907077162a508c3953913e25ee1ae7e1c49888812e86e4a955546"),
+    ("/vi.tzf.gz", "57435cb0ccc03aabd571b15fe550dcb5474f7abc75d4e7f541aaa7d5cf6d25fe"),
+    ("/yue.tzf.gz", "8e7cce5aed5c546930259bb7f0eb5073b72194c2a403775b5b30e00c32fec29e"),
+    ("/zh.tzf.gz", "533cd1ccf30fc6f4e0308dfa81f80f0323bacc51a927c1850a24e7a8e176bb59"),
+    ("/silero_vad.onnx.gz", "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13"),
+    ("/tinylid.bin.gz", "40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876"),
     // Language detector
     ("/ecapa.int8pc.onnx", "adcbcbfdd50e9116adb2885ccef4d328706ef9e3fecc3dd76fbb9471941240c0"),
     ("/labels.txt", "0e81818d853af7cb2c71f4079a42e9ea938f04256a4dded713cd9a427fc99775"),
@@ -157,6 +200,14 @@ pub fn remote_files(model_id: &str, url: &str) -> Result<Vec<RemoteFile>> {
     if let Some(base) = url.strip_prefix("hf-lid:") {
         return Ok(under(base, &["ecapa.int8pc.onnx", "labels.txt"]));
     }
+    if let Some(pack) = url.strip_prefix("hf-tzf:") {
+        let mut files = vec![file("model.tzf.gz", pack.to_string())];
+        files.extend(under(
+            TINYASR_URL,
+            &["silero_vad.onnx.gz", "tinylid.bin.gz"],
+        ));
+        return Ok(files);
+    }
 
     let name = url.rsplit('/').next().unwrap_or(url);
     Ok(vec![file(name, url.to_string())])
@@ -189,6 +240,11 @@ fn required_files(engine: &EngineType) -> &'static [&'static [&'static str]] {
         EngineType::SenseVoice => &[&["model.int8.onnx", "model.onnx"], &["tokens.txt"]],
         EngineType::IndicConformer => &[&["model.onnx"], &["vocab.json"]],
         EngineType::LanguageId => &[&["ecapa.int8pc.onnx"], &["labels.txt"]],
+        EngineType::TinyAsr => &[
+            &["model.tzf.gz"],
+            &["silero_vad.onnx.gz"],
+            &["tinylid.bin.gz"],
+        ],
         // Single-file models.
         EngineType::Whisper | EngineType::GigaAM => &[],
     }
