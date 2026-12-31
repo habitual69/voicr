@@ -641,6 +641,11 @@ impl Daemon {
         self.clients.broadcast(&Event::recording("started"));
         info!("Recording started");
 
+        // TinyASR detects the language itself, among the ones its model knows.
+        if !model.as_deref().is_some_and(|m| self.models.is_tiny_asr(m)) {
+            self.spawn_language_routing(id);
+        }
+
         // Load the model while the user speaks. Costs nothing if it already is.
         if let Some(model) = model {
             let transcriber = self.transcriber.clone();
@@ -650,7 +655,6 @@ impl Daemon {
                 }
             });
         }
-        self.spawn_language_routing(id);
     }
 
     fn cancel_recording(&self) {
@@ -725,14 +729,10 @@ impl Daemon {
             // The background daemon has no stdout, so this reaches a terminal
             // or a pipe, never the log.
             Ok(false) if delivery == Delivery::Report => println!("{}", text),
-            Ok(false) => {
-                // Give the user time to let go of the hotkey's modifiers.
-                std::thread::sleep(Duration::from_millis(200));
-                match crate::hotkey::paste_text(&text, output.append_trailing_space) {
-                    Ok(()) => info!("Pasted"),
-                    Err(e) => error!("Paste failed: {}", e),
-                }
-            }
+            Ok(false) => match crate::hotkey::paste_text(&text, output.append_trailing_space) {
+                Ok(()) => info!("Pasted"),
+                Err(e) => error!("Paste failed: {}", e),
+            },
             Err(e) => {
                 error!("Could not deliver the transcript: {:#}", e);
                 self.clients.broadcast(&Event::error(format!("{:#}", e)));

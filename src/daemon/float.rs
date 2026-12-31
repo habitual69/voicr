@@ -1,8 +1,9 @@
 //! Draggable always-on-top desktop status badge (Windows).
 //!
-//! A 64 px layered window that lives on the desktop, above other windows:
-//! pulsing green when idle, red while recording, a rotating blue arc while
-//! transcribing, amber while a model loads. Drag to move (the position is
+//! Five small dots on a dark pill, above other windows: breathing green when
+//! idle, a moving wave of colour while recording, hopping blue while
+//! transcribing, amber while a model loads. The window is a transparent square
+//! of 64 px around them. Drag to move (the position is
 //! saved); click or right-click for the quick menu.
 //!
 //! Runs on its own thread with a hidden window class, independent of the tray
@@ -12,6 +13,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use log::{info, warn};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -35,13 +37,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WNDCLASSW,
 };
 
-use super::badge::{render_badge, Kind};
+use super::badge::{render_dots, Kind, LOOP_SECONDS, PILL};
 use super::menu::{wide, Choice, QuickMenu};
 use super::{Daemon, DaemonState};
 use crate::sync::LockExt;
 
 const BASE_SIZE: f32 = 64.0;
 const TIMER_ID: usize = 2;
+/// Milliseconds between frames: relaxed at rest, smooth while something happens.
+const RESTING_FRAME: u32 = 100;
+const ACTIVE_FRAME: u32 = 33;
+/// Seconds the dots take to turn into the wave and back.
+const TRANSITION: f32 = 0.2;
 /// Posted after a left click so the popup opens only once the mouse-up has
 /// been fully processed (otherwise the same click can dismiss it).
 const FLOAT_MENU_MESSAGE: u32 = WM_APP + 2;
@@ -70,8 +77,11 @@ struct FloatRuntime {
     bitmap: HBITMAP,
     old_bitmap: HGDIOBJ,
     bits: *mut u8,
-    last_frame: Option<String>,
-    tick: u32,
+    started: Instant,
+    last_frame: Instant,
+    frame_interval: u32,
+    /// 0 for resting dots, 1 for the full wave.
+    energy: f32,
     dragging: bool,
     drag_offset: (i32, i32),
     drag_start: (i32, i32),
@@ -178,8 +188,10 @@ unsafe fn run(daemon: Arc<Daemon>) -> Result<(), String> {
         bitmap,
         old_bitmap,
         bits: bits as *mut u8,
-        last_frame: None,
-        tick: 0,
+        started: Instant::now(),
+        last_frame: Instant::now(),
+        frame_interval: RESTING_FRAME,
+        energy: 0.0,
         dragging: false,
         drag_offset: (0, 0),
         drag_start: (0, 0),
@@ -188,10 +200,9 @@ unsafe fn run(daemon: Arc<Daemon>) -> Result<(), String> {
     CONTEXT.store(Box::into_raw(runtime), Ordering::Relaxed);
 
     if let Some(ctx) = CONTEXT.load(Ordering::Relaxed).as_mut() {
-        ctx.paint(Kind::Idle, 0);
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(hwnd, TIMER_ID, 200, None);
         ctx.tick();
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(hwnd, TIMER_ID, ctx.frame_interval, None);
     }
     info!("Floating desktop icon active");
 
@@ -268,7 +279,7 @@ unsafe extern "system" fn float_wndproc(
             0
         }
         WM_NCHITTEST => {
-            // Transparent corners: only the badge circle is clickable.
+            // Only the pill is clickable, not the empty space around it.
             let mut point = POINT {
                 x: (lparam & 0xFFFF) as i16 as i32,
                 y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
@@ -276,10 +287,10 @@ unsafe extern "system" fn float_wndproc(
             ScreenToClient(hwnd, &mut point);
             let mut rect: RECT = zeroed();
             GetWindowRect(hwnd, &mut rect);
-            let radius = (rect.right - rect.left) as f32 / 2.0 - 1.0;
-            let dx = point.x as f32 - radius - 1.0;
-            let dy = point.y as f32 - radius - 1.0;
-            if dx * dx + dy * dy > radius * radius {
+            let unit = (rect.right - rect.left) as f32 / BASE_SIZE;
+            let dx = (point.x as f32 / unit - BASE_SIZE / 2.0).abs();
+            let dy = (point.y as f32 / unit - BASE_SIZE / 2.0).abs();
+            if dx > PILL.0 || dy > PILL.1 {
                 HTTRANSPARENT as LRESULT
             } else {
                 HTCLIENT as LRESULT
@@ -333,8 +344,9 @@ impl FloatRuntime {
         );
     }
 
-    unsafe fn paint(&mut self, kind: Kind, phase: usize) {
-        let pixels = render_badge(self.size as usize, kind, phase);
+    unsafe fn paint(&mut self, kind: Kind) {
+        let time = self.started.elapsed().as_secs_f64() % LOOP_SECONDS as f64;
+        let pixels = render_dots(self.size as usize, kind, time as f32, self.energy);
         std::ptr::copy_nonoverlapping(
             pixels.as_ptr(),
             self.bits,
@@ -376,20 +388,33 @@ impl FloatRuntime {
         let state = self.daemon.state();
         let loading = self.daemon.transcriber.is_model_loading();
 
-        self.tick = self.tick.wrapping_add(1);
-        let (kind, phase) = match state {
-            DaemonState::Recording => (Kind::Recording, (self.tick as usize / 2) % 2),
-            DaemonState::Transcribing => (Kind::Transcribing, self.tick as usize % 6),
-            DaemonState::Idle if loading => (Kind::Loading, 0),
-            DaemonState::Idle => (Kind::Idle, (self.tick as usize / 3) % 2),
+        let kind = match state {
+            DaemonState::Recording => Kind::Recording,
+            DaemonState::Transcribing => Kind::Transcribing,
+            DaemonState::Idle if loading => Kind::Loading,
+            DaemonState::Idle => Kind::Idle,
         };
 
-        let key = format!("{:?}|{}", kind, phase);
-        if self.last_frame.as_deref() == Some(key.as_str()) {
-            return;
+        let step = self.last_frame.elapsed().as_secs_f32() / TRANSITION;
+        self.last_frame = Instant::now();
+        self.energy = if kind == Kind::Recording {
+            (self.energy + step).min(1.0)
+        } else {
+            (self.energy - step).max(0.0)
+        };
+        self.paint(kind);
+
+        let is_resting = matches!(kind, Kind::Idle | Kind::Loading) && self.energy == 0.0;
+        let interval = if is_resting {
+            RESTING_FRAME
+        } else {
+            ACTIVE_FRAME
+        };
+        if interval != self.frame_interval {
+            self.frame_interval = interval;
+            // The same id replaces the running timer.
+            SetTimer(self.hwnd, TIMER_ID, interval, None);
         }
-        self.last_frame = Some(key);
-        self.paint(kind, phase);
     }
 
     unsafe fn begin_drag(&mut self) {

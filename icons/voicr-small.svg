@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="voicr">
+  <!-- voicr icon for sizes below 48 px. The bars sit on whole pixels at 16 and 32 px. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1B2230"/>
+      <stop offset="1" stop-color="#090B10"/>
+    </linearGradient>
+    <linearGradient id="mark" gradientUnits="userSpaceOnUse" x1="0" y1="192" x2="0" y2="832">
+      <stop offset="0" stop-color="#5CFFC4"/>
+      <stop offset="1" stop-color="#00D98A"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="208" fill="url(#tile)"/>
+  <g fill="url(#mark)">
+    <rect x="64" y="192" width="128" height="320" rx="58"/>
+    <rect x="256" y="320" width="128" height="384" rx="58"/>
+    <rect x="448" y="512" width="128" height="320" rx="58"/>
+    <rect x="640" y="320" width="128" height="384" rx="58"/>
+    <rect x="832" y="192" width="128" height="320" rx="58"/>
+  </g>
+</svg>
