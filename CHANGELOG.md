@@ -1,3 +1,56 @@
+## Unreleased
+
+### Behaviour changes
+- `output.method` now applies everywhere. With `clipboard` or `file`, hotkey takes are copied or written to the file **instead of** being pasted. The default, `stdout`, still pastes them.
+- Whole-word replacements run last and insert their text exactly as written, including line breaks. An empty replacement deletes the phrase.
+- `transcription.app_language` defaults to `auto`. `en`, the old default, is treated the same way, so English filler words such as "um" are no longer removed from other languages.
+- `voicr daemon` returns once the daemon is running and fails if it could not start. The background daemon no longer writes transcripts to its log.
+- The Web UI address with its token is printed by `voicr daemon` and the new `voicr ui`, and is no longer logged.
+- Invalid values are rejected by `voicr config set`, the socket and the Web UI. A config file that cannot be read is reported with its name.
+- The `partial_size` field is gone from the `models` response.
+
+### Fixed: recording and transcription
+- A microphone that is unplugged, fails or silently stalls no longer blocks the daemon. It is reopened for the next take, also when the default device or the setting changes.
+- A failed transcription keeps the recording in the history instead of losing it.
+- Fuzzy custom words no longer replace unrelated words, swallow neighbouring words or match across punctuation, and they work with non-Latin scripts.
+- "ah" and "mm" are no longer removed as filler words ("5 mm" kept only the number).
+- Stereo WAV files are mixed down instead of being read at half speed. 8, 24 and 32-bit files are supported.
+- An idle timeout could unload a model right after it was preloaded.
+- Sarvam AI is sent only the language codes it accepts.
+
+### Fixed: daemon
+- Start, stop, cancel and language detection can no longer overlap. A late language detection cannot change the model of a later take.
+- Windows: a script that captures the output of `voicr daemon` no longer hangs until the daemon ends.
+- A second daemon stops before touching anything that belongs to the first one.
+- Slow or silent clients cannot hold up the daemon or make its memory grow, and a temporary error while accepting clients no longer ends it.
+- Settings changed at the same time in the Web UI, the tray menu and the command line no longer overwrite each other.
+
+### Fixed: hotkeys and pasting
+- With overlapping combos, the one with the most modifiers wins.
+- Windows: modifier keys no longer get stuck after the lock screen or a UAC prompt, and locking the screen ends a held recording.
+- Linux: keyboards plugged in later are recognized.
+- "Stop and transcribe" in the tray and badge menus pastes into the window you were working in.
+- Text with several lines is pasted as a whole instead of being typed with Enter after each line (Linux, macOS).
+- ydotool 1.x is given key codes, which it needs for Ctrl+V.
+
+### Fixed: other
+- Model downloads are retried after an interruption and checked against SHA-256 checksums. They can be cancelled and cannot run twice at the same time.
+- Web UI: saving a hotkey, port or icon setting now restarts the daemon as intended. Saving writes only what was changed. Long requests no longer block the page. The output file and the history retention can be set.
+- The floating badge returns to a visible monitor if its own is disconnected, and "Loading" is shown only while a model loads.
+- `voicr setup` downloads the selected model instead of always the default one.
+- Autostart entries work with spaces, special characters and non-ASCII letters in the path.
+
+### Security
+- Windows: only your own account can open the control pipe.
+- Linux: the setup no longer passes a file in `/tmp` to a root shell.
+- Linux, macOS: the config and data directories are private to your account.
+
+### Build
+- Rust is pinned to 1.99.0, because cargo 1.100 changed the build directory in a way that the ONNX Runtime bindings do not support.
+- Releases are built from the locked dependencies after all tests pass, and include `SHA256SUMS`.
+
+---
+
 ## What's New in v0.4.1
 
 ### Changed: full Web UI redesign (dark premium theme)

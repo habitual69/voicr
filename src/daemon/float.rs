@@ -11,41 +11,37 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::Arc;
 
 use log::{info, warn};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, ScreenToClient,
-    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, MonitorFromPoint,
+    ReleaseDC, ScreenToClient, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    MONITOR_DEFAULTTONULL,
 };
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, HTCLIENT, HTTRANSPARENT,
-    HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    ULW_ALPHA, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowRect, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW,
 };
 
 use super::badge::{render_badge, Kind};
-use super::tray::TrayHandles;
-use super::DaemonState;
+use super::menu::{wide, Choice, QuickMenu};
+use super::{Daemon, DaemonState};
+use crate::sync::LockExt;
 
 const BASE_SIZE: f32 = 64.0;
 const TIMER_ID: usize = 2;
-const MENU_TOGGLE: usize = 1;
-const MENU_SETTINGS: usize = 2;
-const MENU_HIDE: usize = 3;
-const MENU_QUIT: usize = 9;
-const MENU_MODEL_BASE: usize = 100;
 /// Posted after a left click so the popup opens only once the mouse-up has
 /// been fully processed (otherwise the same click can dismiss it).
 const FLOAT_MENU_MESSAGE: u32 = WM_APP + 2;
@@ -53,18 +49,19 @@ const FLOAT_MENU_MESSAGE: u32 = WM_APP + 2;
 static CONTEXT: AtomicPtr<FloatRuntime> = AtomicPtr::new(std::ptr::null_mut());
 static MENU_IS_OPEN: AtomicBool = AtomicBool::new(false);
 
-pub fn spawn(handles: TrayHandles) {
+pub fn spawn(daemon: Arc<Daemon>) {
     let _ = std::thread::Builder::new()
         .name("voicr-float".into())
         .spawn(move || {
-            if let Err(e) = unsafe { run(handles) } {
+            if let Err(e) = unsafe { run(daemon) } {
                 warn!("Floating desktop icon failed: {}", e);
             }
         });
 }
 
 struct FloatRuntime {
-    handles: TrayHandles,
+    daemon: Arc<Daemon>,
+    menu: QuickMenu,
     hwnd: HWND,
     x: i32,
     y: i32,
@@ -75,21 +72,17 @@ struct FloatRuntime {
     bits: *mut u8,
     last_frame: Option<String>,
     tick: u32,
-    menu_models: Vec<String>,
     dragging: bool,
     drag_offset: (i32, i32),
     drag_start: (i32, i32),
     moved: bool,
 }
 
-unsafe fn run(handles: TrayHandles) -> Result<(), String> {
-    let (enabled, saved_x, saved_y) = {
-        let config = handles.config.lock().unwrap_or_else(|e| e.into_inner());
-        (config.float.enabled, config.float.x, config.float.y)
+unsafe fn run(daemon: Arc<Daemon>) -> Result<(), String> {
+    let saved_position = {
+        let config = daemon.config.locked();
+        config.float.x.zip(config.float.y)
     };
-    if !enabled {
-        return Ok(());
-    }
 
     // Per-monitor DPI awareness: the badge renders at physical pixels, so it
     // stays sharp on scaled displays instead of being bitmap-stretched.
@@ -135,12 +128,10 @@ unsafe fn run(handles: TrayHandles) -> Result<(), String> {
     let dpi = GetDpiForWindow(hwnd);
     let scale = (dpi as f32 / 96.0).max(1.0);
     let size = (BASE_SIZE * scale).round() as i32;
-    let screen_width = GetSystemMetrics(SM_CXSCREEN);
-    let screen_height = GetSystemMetrics(SM_CYSCREEN);
-    let default_x = (screen_width - size - (24.0 * scale) as i32).max(0);
-    let default_y = (screen_height - size - (96.0 * scale) as i32).max(0);
-    let x = saved_x.unwrap_or(default_x);
-    let y = saved_y.unwrap_or(default_y);
+    // The monitor it was last on may be gone.
+    let (x, y) = saved_position
+        .filter(|(x, y)| is_on_screen(*x, *y, size))
+        .unwrap_or_else(|| default_position(size));
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, size, size, SWP_NOACTIVATE);
 
     let screen_dc = GetDC(std::ptr::null_mut());
@@ -177,7 +168,8 @@ unsafe fn run(handles: TrayHandles) -> Result<(), String> {
     }
 
     let runtime = Box::new(FloatRuntime {
-        handles,
+        menu: QuickMenu::new(daemon.clone(), hwnd),
+        daemon,
         hwnd,
         x,
         y,
@@ -188,7 +180,6 @@ unsafe fn run(handles: TrayHandles) -> Result<(), String> {
         bits: bits as *mut u8,
         last_frame: None,
         tick: 0,
-        menu_models: Vec::new(),
         dragging: false,
         drag_offset: (0, 0),
         drag_start: (0, 0),
@@ -241,6 +232,12 @@ unsafe extern "system" fn float_wndproc(
                 if let Some(ctx) = CONTEXT.load(Ordering::Relaxed).as_mut() {
                     ctx.tick();
                 }
+            }
+            0
+        }
+        WM_DISPLAYCHANGE => {
+            if let Some(ctx) = CONTEXT.load(Ordering::Relaxed).as_mut() {
+                ctx.keep_on_screen();
             }
             0
         }
@@ -300,7 +297,42 @@ unsafe extern "system" fn float_wndproc(
     }
 }
 
+/// Whether the middle of the badge is on some monitor.
+unsafe fn is_on_screen(x: i32, y: i32, size: i32) -> bool {
+    let centre = POINT {
+        x: x.saturating_add(size / 2),
+        y: y.saturating_add(size / 2),
+    };
+    !MonitorFromPoint(centre, MONITOR_DEFAULTTONULL).is_null()
+}
+
+/// Bottom right of the primary monitor, clear of the taskbar.
+unsafe fn default_position(size: i32) -> (i32, i32) {
+    let scale = size as f32 / BASE_SIZE;
+    let x = GetSystemMetrics(SM_CXSCREEN) - size - (24.0 * scale) as i32;
+    let y = GetSystemMetrics(SM_CYSCREEN) - size - (96.0 * scale) as i32;
+    (x.max(0), y.max(0))
+}
+
 impl FloatRuntime {
+    /// A monitor was removed or rearranged: bring the badge back if it is now
+    /// out of reach. The saved position is kept for when the monitor returns.
+    unsafe fn keep_on_screen(&mut self) {
+        if is_on_screen(self.x, self.y, self.size) {
+            return;
+        }
+        (self.x, self.y) = default_position(self.size);
+        SetWindowPos(
+            self.hwnd,
+            HWND_TOPMOST,
+            self.x,
+            self.y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+
     unsafe fn paint(&mut self, kind: Kind, phase: usize) {
         let pixels = render_badge(self.size as usize, kind, phase);
         std::ptr::copy_nonoverlapping(
@@ -340,19 +372,15 @@ impl FloatRuntime {
     }
 
     unsafe fn tick(&mut self) {
-        let state = self
-            .handles
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let loaded = self.handles.tm.is_model_loaded();
+        self.menu.track_focus();
+        let state = self.daemon.state();
+        let loading = self.daemon.transcriber.is_model_loading();
 
         self.tick = self.tick.wrapping_add(1);
         let (kind, phase) = match state {
             DaemonState::Recording => (Kind::Recording, (self.tick as usize / 2) % 2),
             DaemonState::Transcribing => (Kind::Transcribing, self.tick as usize % 6),
-            DaemonState::Idle if !loaded => (Kind::Loading, 0),
+            DaemonState::Idle if loading => (Kind::Loading, 0),
             DaemonState::Idle => (Kind::Idle, (self.tick as usize / 3) % 2),
         };
 
@@ -408,14 +436,13 @@ impl FloatRuntime {
         ReleaseCapture();
 
         if self.moved {
-            let mut config = self
-                .handles
-                .config
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            config.float.x = Some(self.x);
-            config.float.y = Some(self.y);
-            if let Err(e) = crate::config::save_config(&config) {
+            let (x, y) = (self.x, self.y);
+            let saved = crate::config::update_config(&self.daemon.config, |config| {
+                config.float.x = Some(x);
+                config.float.y = Some(y);
+                Ok(())
+            });
+            if let Err(e) = saved {
                 warn!("Could not save floating-icon position: {}", e);
             }
         } else {
@@ -426,224 +453,28 @@ impl FloatRuntime {
         }
     }
 
-    unsafe fn is_recording(&self) -> bool {
-        *self.handles.state.lock().unwrap_or_else(|e| e.into_inner()) == DaemonState::Recording
-    }
-
-    unsafe fn downloaded_models(&self) -> Vec<(String, String, bool)> {
-        let selected = self
-            .handles
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .model
-            .selected
-            .clone();
-        self.handles
-            .mm
-            .get_available_models()
-            .into_iter()
-            .filter(|m| m.is_downloaded)
-            .map(|m| (m.id.clone(), m.name.clone(), m.id == selected))
-            .collect()
-    }
-
     unsafe fn show_menu(&mut self) {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-
-        let toggle = if self.is_recording() {
-            "Stop and transcribe"
-        } else {
-            "Start recording"
-        };
-        append(menu, MF_STRING, MENU_TOGGLE, toggle);
-        append(menu, MF_SEPARATOR, 0, "");
-
-        let models = self.downloaded_models();
-        self.menu_models = models.iter().map(|(id, _, _)| id.clone()).collect();
-        let submenu = CreatePopupMenu();
-        for (index, (_, name, selected)) in models.iter().enumerate() {
-            let mut flags = MF_STRING;
-            if *selected {
-                flags |= MF_CHECKED;
-            }
-            append(submenu, flags, MENU_MODEL_BASE + index, name);
-        }
-        append_submenu(menu, submenu, "Model");
-
-        append(menu, MF_SEPARATOR, 0, "");
-        append(menu, MF_STRING, MENU_SETTINGS, "Open settings");
-        append(menu, MF_STRING, MENU_HIDE, "Hide floating icon");
-        append(menu, MF_STRING, MENU_QUIT, "Quit voicr");
-
-        let mut point: POINT = zeroed();
-        GetCursorPos(&mut point);
-        SetForegroundWindow(self.hwnd);
         MENU_IS_OPEN.store(true, Ordering::Relaxed);
-        let command = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            point.x,
-            point.y,
-            0,
-            self.hwnd,
-            std::ptr::null(),
-        );
+        let choice = self.menu.show(true);
         MENU_IS_OPEN.store(false, Ordering::Relaxed);
-        DestroyMenu(menu);
-        PostMessageW(self.hwnd, WM_NULL, 0, 0);
-
-        match command as usize {
-            MENU_TOGGLE => self.toggle(),
-            MENU_SETTINGS => self.open_ui(),
-            MENU_HIDE => self.hide(),
-            MENU_QUIT => self.quit(),
-            id if id >= MENU_MODEL_BASE => self.select_model(id),
-            _ => {}
-        }
-    }
-
-    unsafe fn toggle(&mut self) {
-        let state = self
-            .handles
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        match state {
-            DaemonState::Idle => {
-                super::do_start_recording(
-                    &self.handles.clients,
-                    &self.handles.state,
-                    &self.handles.recorder,
-                    &self.handles.config,
-                    &self.handles.tm,
-                    &self.handles.mm,
-                    &self.handles.lid,
-                    &self.handles.take_model,
-                    None,
-                );
+        match choice {
+            Some(Choice::Hide) => self.hide(),
+            Some(Choice::Quit) => {
+                DestroyWindow(self.hwnd);
             }
-            DaemonState::Recording => {
-                super::do_stop_transcribe_paste(
-                    &self.handles.clients,
-                    &self.handles.state,
-                    &self.handles.recorder,
-                    &self.handles.tm,
-                    &self.handles.config,
-                    &self.handles.take_model,
-                );
-            }
-            DaemonState::Transcribing => {}
+            None => {}
         }
-    }
-
-    unsafe fn select_model(&mut self, command: usize) {
-        let index = command - MENU_MODEL_BASE;
-        let Some(model_id) = self.menu_models.get(index).cloned() else {
-            return;
-        };
-        {
-            let mut config = self
-                .handles
-                .config
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            config.model.selected = model_id.clone();
-            if let Err(e) = crate::config::save_config(&config) {
-                warn!("Floating icon: could not save model selection: {}", e);
-            }
-        }
-        let tm = self.handles.tm.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = tm.ensure_model_loaded() {
-                warn!("Floating icon: model switch failed: {}", e);
-            }
-        });
-    }
-
-    unsafe fn open_ui(&self) {
-        let (enabled, port) = {
-            let config = self
-                .handles
-                .config
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            (config.web.enabled, config.web.port)
-        };
-        if !enabled {
-            return;
-        }
-        let token = crate::paths::data_dir()
-            .ok()
-            .and_then(|dir| std::fs::read_to_string(dir.join("ui_token")).ok())
-            .map(|token| token.trim().to_string());
-        let Some(token) = token else {
-            return;
-        };
-        let url = format!("http://127.0.0.1:{}/?token={}", port, token);
-        let operation = wide("open");
-        let file = wide(&url);
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            operation.as_ptr(),
-            file.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-        );
     }
 
     unsafe fn hide(&mut self) {
-        {
-            let mut config = self
-                .handles
-                .config
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+        let saved = crate::config::update_config(&self.daemon.config, |config| {
             config.float.enabled = false;
-            if let Err(e) = crate::config::save_config(&config) {
-                warn!("Could not save floating-icon setting: {}", e);
-            }
+            Ok(())
+        });
+        if let Err(e) = saved {
+            warn!("Could not save floating-icon setting: {}", e);
         }
         info!("Floating desktop icon hidden");
         DestroyWindow(self.hwnd);
     }
-
-    unsafe fn quit(&mut self) {
-        self.handles.shutdown_flag.store(true, Ordering::Relaxed);
-        self.handles.shutdown_notify.notify_one();
-        super::arm_forced_exit();
-        DestroyWindow(self.hwnd);
-    }
-}
-
-fn wide(value: &str) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    std::ffi::OsStr::new(value)
-        .encode_wide()
-        .chain(Some(0))
-        .collect()
-}
-
-unsafe fn append(
-    menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
-    flags: u32,
-    id: usize,
-    text: &str,
-) {
-    let text = wide(text);
-    AppendMenuW(menu, flags, id, text.as_ptr());
-}
-
-unsafe fn append_submenu(
-    menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
-    submenu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
-    text: &str,
-) {
-    let text = wide(text);
-    AppendMenuW(menu, MF_POPUP, submenu as usize, text.as_ptr());
 }

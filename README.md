@@ -105,11 +105,13 @@ sudo mv voicr /usr/local/bin/
 
 Download `voicr-windows-x86_64.exe`, rename it to `voicr.exe`, and move it to a folder in your `%PATH%` (e.g. `C:\Windows\System32\`).
 
-> **Note:** On Linux and macOS the daemon listens on a per-user Unix socket (`$XDG_RUNTIME_DIR/voicr/voicr.sock`, falling back to a per-user temp directory) with `0600` permissions. On Windows it uses the `\\.\pipe\voicr` named pipe.
+> **Note:** On Linux and macOS the daemon listens on a per-user Unix socket (`$XDG_RUNTIME_DIR/voicr/voicr.sock`, falling back to a per-user temp directory) with `0600` permissions. On Windows it uses the `\\.\pipe\voicr` named pipe, which only your account can open. If two people are logged in to the same PC, the second one needs a different name: `voicr daemon --socket \\.\pipe\voicr-second` and `voicr send ... --socket \\.\pipe\voicr-second`.
+>
+> Each release includes a `SHA256SUMS` file to check downloads against.
 
 ### Build from source
 
-Requires [Rust](https://rustup.rs/) stable.
+Requires [Rust](https://rustup.rs/). The version is pinned in `rust-toolchain.toml`, and rustup installs it on the first build. (cargo 1.100 and later cannot build the current ONNX Runtime bindings.)
 
 The default build includes the CPU Whisper backend (whisper.cpp), which needs CMake and libclang for bindgen:
 
@@ -156,12 +158,12 @@ voicr model download parakeet-tdt-0.6b-v3
 voicr
 
 # 3. Or run as a daemon and control it from anywhere
-voicr daemon &
+voicr daemon
 voicr send toggle        # start recording
 voicr send toggle        # stop and transcribe
 
-# 4. Open the Web UI printed at daemon startup
-#    http://127.0.0.1:7898/?token=...
+# 4. Open the Web UI at the address this prints
+voicr ui                 # http://127.0.0.1:7898/?token=...
 ```
 
 On Windows the daemon also shows a tray icon and a floating desktop badge by default. Right-click either for Start/Stop, model switching, settings, and quit; drag the floating badge anywhere and its position is remembered. Both can be turned off under **System → Desktop icons**.
@@ -208,7 +210,7 @@ voicr => Voicr
 my signature => Best regards, Arbind
 ```
 
-Matching is case-insensitive and whole-word; longer phrases win over shorter ones, and punctuation around a match is preserved. Rules run on local and cloud transcripts alike. **Fuzzy custom words** in the same card help the recognizer pick near-misses (`Voicr`, `IndicConformer`, `Parakeet`).
+Matching is case-insensitive and whole-word; longer phrases win over shorter ones, and punctuation around a match is preserved. Write `\n` in the replacement to start a new line. Rules run last, on local and cloud transcripts alike, and insert their text exactly as written. **Fuzzy custom words** in the same card correct near-misses (`Voicr`, `IndicConformer`, `Parakeet`).
 
 ### Auto language routing
 
@@ -233,7 +235,7 @@ The detector is a utility model, not a transcriber — it does not appear in `vo
 
 Saving a setting that needs a fresh process (hotkey combo/profiles, Web UI port, tray/float toggles) restarts the daemon automatically. The page waits for the new process, then reloads; a port change moves the page to the new port. The **Restart daemon** button remains as a manual fallback. Saving settings that are read live (VAD, vocabulary, thresholds, output) refreshes the form without a restart.
 
-CLI config changes do not auto-restart a running daemon — run `voicr send shutdown` and start the daemon again, or use the Web UI.
+Changes made with `voicr config set` and `voicr model set` reach a running daemon right away, except for those same settings that need a fresh process: for these, run `voicr send shutdown` and start the daemon again, or use the Web UI. After editing `config.toml` by hand, run `voicr send reload`.
 
 ---
 
@@ -292,14 +294,17 @@ On first run, voicr downloads the recommended model automatically. After that, j
 
 ### `voicr daemon`
 
-Starts a background daemon that listens on a Unix socket for commands.
+Starts a background daemon that listens on a Unix socket (or named pipe) for commands. The command returns once the daemon is running, and reports an error if it could not start. Only one daemon can run per socket.
 
 ```bash
 voicr daemon                          # default per-user socket (see below)
 voicr daemon --socket /run/voicr.sock # custom socket path
+voicr daemon --foreground             # stay attached to the terminal
 ```
 
-The daemon loads the configured model at startup, then waits for commands. Transcription results are broadcast to all connected clients and also printed to stdout (useful for piping).
+The daemon loads the configured model at startup, then waits for commands. Transcription results are broadcast to all connected clients. With `--foreground` they are also printed to stdout (useful for piping). The background daemon writes its messages, but never what you said, to `daemon.log` in the data directory.
+
+If a transcription fails, for example because the cloud provider cannot be reached, the recording is kept in the history as "(transcription failed, recording kept)", so nothing you said is lost.
 
 ### `voicr send <command>`
 
@@ -311,6 +316,7 @@ voicr send stop            # stop recording and transcribe
 voicr send toggle          # start if idle, stop if recording
 voicr send cancel          # cancel recording without transcribing
 voicr send status          # query current state
+voicr send reload          # re-read the config file
 voicr send shutdown        # shut the daemon down
 
 # wait for and print the result
@@ -382,6 +388,12 @@ voicr history export                  # export all history as JSON
 voicr history export --output out.json
 ```
 
+### `voicr ui`
+
+```bash
+voicr ui                              # print the Web UI address, including its access token
+```
+
 ### `voicr devices`
 
 ```bash
@@ -408,7 +420,7 @@ When the daemon is running, voicr serves a dark, console-style configuration das
 http://127.0.0.1:7898
 ```
 
-> **Access token required.** Every route — the page itself and all `/api/*` endpoints — needs the token: open the `?token=` URL the daemon prints at startup (also stored in `ui_token` inside the voicr data directory with owner-only permissions). Without it you get a 401.
+> **Access token required.** Every route — the page itself and all `/api/*` endpoints — needs the token: open the URL printed by `voicr ui` (the token is also stored in `ui_token` inside the voicr data directory with owner-only permissions). Without it you get a 401. The token is never written to the log.
 
 The dashboard is a single self-contained page served directly from the binary: all styles are precompiled and inlined, so it renders identically with no internet access (fonts load as a progressive enhancement).
 
@@ -416,11 +428,11 @@ The sidebar is grouped into **Workspace**, **Recognition**, **Capture**, **Text 
 
 - **Model** — a model gallery with per-model status badges (Loaded / Ready on disk / Downloading / Not downloaded), architecture captions, disk sizes, a live search filter, and explicit **Download / Switch to** buttons. A **Local | Cloud** banner on the same page toggles the active transcription mode
 - **Hotkey / Audio / Transcription / Output / History** — settings cards with hints for every option. **Hotkey** also has a per-language profile editor (click-to-record shortcut + model picker), and **Transcription** has the vocabulary/snippet editor (`heard phrase => replacement`), fuzzy custom words, and the auto-language-detection card (toggle, confidence, detector download). The **History** page also lists recent transcriptions (search, audio playback, star, delete) backed by `/api/history`
-- **Downloads & retention** — every transcription made in daemon, hotkey, or one-shot mode is archived to the local SQLite history when `history.enabled` is on
+- **Downloads & retention** — every transcription made in daemon, hotkey, or one-shot mode is archived to the local SQLite history when `history.enabled` is on. Model downloads are checked against known SHA-256 checksums, retried after an interruption, and can be cancelled
 - **Cloud** — provider selection (Groq, OpenAI, Sarvam AI, Custom) with API keys and dynamic **Fetch Models**
 - **System** — autostart-on-login toggle, the Web UI port, and toggles for the tray icon and floating desktop badge
 
-Changes are staged in the browser; press **Save** (or `Ctrl+S`) to write them. Settings that need a fresh process restart the daemon automatically, and the page reloads (or moves to the new Web UI port) once the replacement is up. The **Restart daemon** button remains as a manual override. Model selection applies instantly — the daemon preloads the chosen model in the background so the next hotkey press does not wait for a load.
+Changes are staged in the browser; press **Save** (or `Ctrl+S`) to write them. Only the settings you changed are written. Settings that need a fresh process restart the daemon automatically, and the page reloads (or moves to the new Web UI port) once the replacement is up. The **Restart daemon** button remains as a manual override. Model selection applies instantly — the daemon preloads the chosen model in the background so the next hotkey press does not wait for a load.
 
 Auto language detection uses the VoxLingua107 ECAPA detector (~22 MB, downloaded separately). It analyzes the take while you speak and switches only when the confidence clears the threshold and the matching per-language model is already downloaded; otherwise the current model stays. Closely related languages (Hindi/Urdu/Nepali, Assamese/Bengali) and very short clips can be confused — use per-language profiles where precision matters. Odia has no detector label, so it cannot be auto-routed.
 
@@ -491,7 +503,7 @@ voicr model set indicconformer-120m-hi
 
 Models are derived from AI4Bharat's IndicConformer (MIT); the ONNX conversions are by `sulabhkatiyar` and licensed **CC-BY-4.0** — attribution is required when redistributing them.
 
-Models are stored in `~/.local/share/voicr/models/` (Linux/macOS) or `%APPDATA%\voicr\models\` (Windows).
+Models are stored in `~/.local/share/voicr/models/` on Linux (`~/Library/Application Support/voicr/models/` on macOS) or `%LOCALAPPDATA%\voicr\models\` (Windows).
 
 ---
 
@@ -504,6 +516,8 @@ voicr config path
 # ~/Library/Application Support/voicr/config.toml  (macOS)
 # %APPDATA%\voicr\config.toml  (Windows)
 ```
+
+The environment variables `VOICR_CONFIG_DIR` and `VOICR_DATA_DIR` override the config directory and the directory for models, history and recordings.
 
 Full config with defaults:
 ```toml
@@ -527,7 +541,8 @@ translate_to_english = false    # translate to English (Whisper only)
 custom_words = []               # fuzzy-correct near-misses (e.g. ["Alice", "Bob"])
 filter_filler_words = true      # remove um/uh/etc from output
 word_correction_threshold = 0.3
-app_language = "en"             # language used to pick filler-word defaults
+app_language = "auto"           # language whose filler words are removed when the
+                                # transcription language is not known
 auto_route = false              # detect the language mid-take and switch models
 lid_threshold = 0.6             # detector confidence needed before switching
 
@@ -543,12 +558,15 @@ to = "Best regards, Arbind"
 
 [history]
 enabled = true                  # save transcriptions to local SQLite database
-limit = 100                     # max entries to keep
+limit = 100                     # max entries to keep (only with preserve_limit)
 retention = "months3"           # how long to keep entries
                                 # values: never | preserve_limit | 3days | 2weeks | 3months
 
 [output]
-method = "stdout"               # where to send results: stdout | clipboard | file
+method = "stdout"               # stdout: hotkey takes are pasted into the focused window,
+                                #   other results are printed
+                                # clipboard: copy only
+                                # file: append to file_path only
 file_path = ""                  # path when method = "file"
 append_newline = true
 append_trailing_space = false
@@ -621,6 +639,10 @@ voicr config set cloud.enabled true
 voicr config set transcription.auto_route true
 voicr config set transcription.lid_threshold 0.6
 
+# Collect everything in a file instead of pasting it
+voicr config set output.file_path ~/notes.txt
+voicr config set output.method file
+
 # Desktop status icons (Windows; restart the daemon after CLI changes)
 voicr config set tray.enabled false
 voicr config set float.enabled false
@@ -628,13 +650,13 @@ voicr config set float.enabled false
 # Replacements and profiles are arrays; edit them in the Web UI or config.toml.
 ```
 
-> Changes made with `voicr config set` are written to disk but a running daemon keeps its in-memory config. Restart it with `voicr send shutdown` and start it again — or use the Web UI, which restarts automatically when needed.
+> A running daemon picks up `voicr config set` changes immediately, except for the hotkeys, the Web UI port and the desktop icons. For those, restart it with `voicr send shutdown` and `voicr daemon`, or use the Web UI, which restarts it automatically.
 
 ---
 
 ## Daemon protocol
 
-The daemon speaks newline-delimited JSON over a Unix socket. Any number of clients can connect simultaneously — events are broadcast to all.
+The daemon speaks newline-delimited JSON over a Unix socket (or named pipe). Any number of clients can connect simultaneously — events are broadcast to all. A client that stops reading is disconnected once 256 events are waiting for it.
 
 ### Commands (client → daemon)
 
@@ -646,6 +668,7 @@ The daemon speaks newline-delimited JSON over a Unix socket. Any number of clien
 {"cmd":"status"}
 {"cmd":"models"}
 {"cmd":"set","key":"model.selected","value":"parakeet-tdt-0.6b-v3"}
+{"cmd":"reload"}
 {"cmd":"shutdown"}
 ```
 
@@ -672,7 +695,7 @@ The daemon speaks newline-delimited JSON over a Unix socket. Any number of clien
 **Auto-type transcriptions (X11)** — replace the socket path with the one the
 daemon prints at startup (default: `$XDG_RUNTIME_DIR/voicr/voicr.sock`).
 ```bash
-voicr daemon &
+voicr daemon
 nc -U "$XDG_RUNTIME_DIR/voicr/voicr.sock" | while IFS= read -r line; do
   text=$(echo "$line" | jq -r 'select(.type=="transcription") | .text')
   [ -n "$text" ] && xdotool type --clearmodifiers "$text"
@@ -702,8 +725,8 @@ Description=voicr speech-to-text daemon
 After=sound.target
 
 [Service]
-ExecStart=/usr/local/bin/voicr daemon
-# For cloud mode: ExecStart=/usr/local/bin/voicr --cloud daemon
+ExecStart=/usr/local/bin/voicr daemon --foreground
+# For cloud mode: ExecStart=/usr/local/bin/voicr --cloud daemon --foreground
 Restart=on-failure
 RestartSec=5
 

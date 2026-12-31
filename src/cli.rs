@@ -65,7 +65,7 @@ pub enum Commands {
 
     /// Send a command to a running daemon
     Send {
-        /// Command to send: start, stop, toggle, cancel, status, shutdown
+        /// Command to send: start, stop, toggle, cancel, status, reload, shutdown
         command: String,
 
         /// Socket path (default: $XDG_RUNTIME_DIR/voicr/voicr.sock, or a per-user temp dir)
@@ -102,6 +102,9 @@ pub enum Commands {
         #[arg(long)]
         no_paste: bool,
     },
+
+    /// Print the address of the settings page, including its access token
+    Ui,
 
     /// Run interactive setup wizard
     Setup,
