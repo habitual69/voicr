@@ -435,14 +435,10 @@ pub fn run_hotkey(
                         let output = config_clone.locked().output.clone();
                         match crate::output::deliver(&output, &text) {
                             Ok(true) => eprintln!("[saved] {:?}", output.method),
-                            Ok(false) => {
-                                // Brief pause so modifier keys are fully released
-                                std::thread::sleep(std::time::Duration::from_millis(200));
-                                match paste_text(&text, output.append_trailing_space) {
-                                    Ok(_) => eprintln!("[pasted]"),
-                                    Err(e) => eprintln!("[paste] {}", e),
-                                }
-                            }
+                            Ok(false) => match paste_text(&text, output.append_trailing_space) {
+                                Ok(_) => eprintln!("[pasted]"),
+                                Err(e) => eprintln!("[paste] {}", e),
+                            },
                             Err(e) => eprintln!("[error] {:#}", e),
                         }
                     }

@@ -200,7 +200,7 @@ fn spawn_rdev(tracker: Arc<Mutex<Tracker>>) -> bool {
 }
 
 /// Ask the system which modifiers are down right now.
-fn actual_modifiers() -> Option<Modifiers> {
+pub(super) fn actual_modifiers() -> Option<Modifiers> {
     #[cfg(windows)]
     return Some(windows_state::modifiers());
     #[cfg(not(windows))]

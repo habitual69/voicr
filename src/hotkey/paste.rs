@@ -3,12 +3,17 @@
 use crate::output::set_clipboard;
 use anyhow::Result;
 
+/// Paste `text` into the focused window once the keys of the hotkey are up.
 pub fn paste_text(text: &str, append_trailing_space: bool) -> Result<()> {
     let pasted = if append_trailing_space {
         format!("{} ", text)
     } else {
         text.to_string()
     };
+
+    // The modifier state is unknown here, so give the user time to let go.
+    #[cfg(not(target_os = "windows"))]
+    std::thread::sleep(std::time::Duration::from_millis(200));
 
     #[cfg(target_os = "linux")]
     return paste_linux(&pasted);
@@ -353,14 +358,28 @@ fn paste_macos(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// A modifier of the hotkey that is still down would turn Ctrl+V into another
+/// shortcut. Someone who keeps it down gets the text after the timeout anyway.
+#[cfg(target_os = "windows")]
+fn wait_for_modifiers_released() {
+    use super::listener::{actual_modifiers, Modifiers};
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_millis(280);
+    while actual_modifiers().is_some_and(|held| held != Modifiers::default())
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn paste_windows(text: &str) -> Result<()> {
     use rdev::{simulate, EventType, Key};
 
     set_clipboard(text)?;
 
-    // Brief pause so modifier keys from the hotkey are fully released
-    std::thread::sleep(std::time::Duration::from_millis(80));
+    wait_for_modifiers_released();
 
     // Simulate Ctrl+V directly — no process spawn, no window flash, no focus steal
     let _ = simulate(&EventType::KeyPress(Key::ControlLeft));
