@@ -1,257 +1,200 @@
 <div align="center">
 
-<img src="icons/voicr.png" alt="voicr" width="96" />
+<img src="icons/voicr.png" alt="voicr logo" width="112" />
 
-<h1>voicr</h1>
+# voicr
 
-<p><strong>Press a key. Speak. Release. Your words appear wherever your cursor is.</strong><br>
-No GUI. Runs entirely on your machine — or via Groq, OpenAI, Sarvam, or a custom cloud endpoint for faster cold-start.</p>
+**Hold a key. Speak. Release. Your words appear at the cursor.**
 
-[![Release](https://img.shields.io/github/v/release/habitual69/voicr?style=flat-square&color=4a90d9)](https://github.com/habitual69/voicr/releases/latest)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
-[![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square&logo=rust)](https://www.rust-lang.org)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue?style=flat-square)](#installation)
+Fast, private speech-to-text for every app on your computer.<br>
+One small Rust program for Windows, Linux and macOS. No account, no telemetry.
+
+[![Release](https://img.shields.io/github/v/release/habitual69/voicr?style=flat-square&color=00b37a)](https://github.com/habitual69/voicr/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/habitual69/voicr/ci.yml?branch=main&style=flat-square&label=checks)](https://github.com/habitual69/voicr/actions/workflows/ci.yml)
+[![Platforms](https://img.shields.io/badge/Windows%20%7C%20Linux%20%7C%20macOS-1b2230?style=flat-square)](#install)
+[![License: MIT](https://img.shields.io/badge/license-MIT-1b2230?style=flat-square)](LICENSE)
+
+[Install](#install) · [Quick start](#quick-start) · [Settings](#settings) · [Models](#models) · [Reference](#reference)
+
+<br>
+
+<img src="docs/images/demo.gif" alt="Hold Ctrl+Space and speak while the voicr dots move as a coloured wave. On release, the sentence appears in the editor." width="760" />
 
 </div>
 
----
+## Install
+
+**Windows** (PowerShell)
+
+```powershell
+irm https://github.com/habitual69/voicr/releases/latest/download/install.ps1 | iex
+```
+
+**Linux (x86_64) and macOS**
+
+```bash
+curl -fsSL https://github.com/habitual69/voicr/releases/latest/download/install.sh | sh
+```
+
+Run the same command again to update. The download is checked against its SHA-256
+checksum, and your settings, models and history are kept.
+
+<details>
+<summary><b>Install options, manual download and requirements</b></summary>
+
+<br>
+
+**Where it goes.** An existing copy is updated where it is. Otherwise voicr is
+installed to `%LOCALAPPDATA%\Programs\voicr`, which is added to your `PATH`, or to
+`~/.local/bin`. Set these environment variables to change that:
+
+| Variable | Meaning |
+|---|---|
+| `VOICR_INSTALL_DIR` | Install to this folder |
+| `VOICR_VERSION` | Install this release, such as `v0.5.0` (the first that supports the installer) |
+
+**Manual download.** Take the file for your system from the
+[latest release](https://github.com/habitual69/voicr/releases/latest), rename it to
+`voicr` (`voicr.exe` on Windows) and put it in a folder on your `PATH`. On Linux and
+macOS, run `chmod +x voicr` first. `SHA256SUMS` in the same release lists the checksums.
+
+| System | File |
+|---|---|
+| Windows x86_64 | `voicr-windows-x86_64.exe` |
+| Linux x86_64 | `voicr-linux-x86_64` |
+| macOS, Apple silicon | `voicr-macos-arm64` |
+| macOS, Intel | `voicr-macos-x86_64` |
+
+**Linux** needs glibc 2.34, OpenSSL 3, ALSA and XTest (Ubuntu 22.04, Debian 12,
+Fedora 36 or newer). On first run, voicr sets up
+[ydotool](https://github.com/ReimuNotMoe/ydotool) for typing and access to the
+`input` group for the hotkey, and may ask for your password.
+
+**macOS** asks for microphone access. If the hotkey does nothing, allow your terminal
+under **System Settings → Privacy & Security → Accessibility**.
+
+</details>
+
+## Quick start
+
+```bash
+voicr              # first run: downloads the default model (478 MB), then listens
+```
+
+Hold **Ctrl+Space**, speak, and let go. The text is pasted into whatever window you
+are in: editor, terminal, browser or chat.
+
+To keep voicr running in the background instead:
+
+```bash
+voicr daemon             # start in the background
+voicr autostart enable   # start when you log in
+voicr ui                 # print the address of the settings page
+```
+
+## Why voicr
+
+| Feature | What it means for you |
+|---|---|
+| 🔒 **Private by default** | Speech is recognized on your computer. Audio leaves it only if you turn on cloud mode. |
+| ⚡ **Quick** | A short sentence takes a fraction of a second on an ordinary CPU. No graphics card needed. |
+| 🌍 **Many languages** | 72 local models for about 100 languages, with a hotkey per language if you like. |
+| 🪶 **Out of the way** | One program and a hotkey. No Electron, no main window. |
+| 🎯 **Your words, your way** | Fix names, expand snippets and drop filler words automatically. |
+| 🛟 **Nothing gets lost** | A failed transcription keeps the recording. History is searchable and stays local. |
+| 🔧 **Scriptable** | A full command line, and JSON over a local socket for your own tools. |
+
+## Settings
+
+Everything can be changed in a settings page that voicr serves on your own computer.
+Run `voicr ui` to get its address. The page works offline, is only reachable from your
+machine, and needs the access token in that address.
 
 <div align="center">
-  <img src="video/demo.gif" alt="voicr demo" width="700" />
+<img src="docs/images/models.png" alt="The Model page lists every model with its size, status, and Download or Switch buttons" width="860" />
+<br>
+<sub><b>Models:</b> search, download and switch. Cloud mode is one click away.</sub>
 </div>
 
----
+<br>
 
-## Why voicr?
+<table>
+<tr>
+<td width="50%"><img src="docs/images/hotkeys.png" alt="Hotkey page with the global combo and one shortcut each for Hindi and Assamese" /><br><sub><b>Hotkeys:</b> one for everyday use, plus one per language.</sub></td>
+<td width="50%"><img src="docs/images/transcription.png" alt="Transcription page with language, filler words and whole-word replacements" /><br><sub><b>Transcription:</b> language, filler words, vocabulary and snippets.</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/images/history.png" alt="History page with recent transcriptions, audio players and search" /><br><sub><b>History:</b> search, replay, star or delete what you said.</sub></td>
+<td width="50%"><img src="docs/images/overview.png" alt="Overview page with daemon state, loaded model, hotkeys and language routing" /><br><sub><b>Overview:</b> what voicr is doing right now.</sub></td>
+</tr>
+</table>
 
-Most voice-to-text tools on the market are either a polished but closed, cloud-only, subscription product ([Wispr Flow](https://wisprflow.ai)), or an open, hybrid local/cloud tool wrapped in a full Electron desktop app ([OpenWhispr](https://github.com/OpenWhispr/openwhispr)). voicr takes a different shape entirely: **headless by default**. It's a single static binary that runs as a background daemon — no Electron, no main window to manage. On Windows you can optionally show a native tray icon and a draggable floating status badge; on every platform a small local Web UI is there when you need it.
+Press **Save** or `Ctrl+S` to apply. If a setting needs a restart, voicr restarts
+itself and the page reconnects.
 
-It's built by a developer, for developers who want a tool that gets out of the way. Set it up once — pick a local model or a cloud provider (Groq, OpenAI, Sarvam, or your own OpenAI-compatible endpoint) — and forget it exists. From then on it's just a hotkey: hold it, talk, release, and the words land wherever your cursor already is — terminal, editor, browser, anywhere.
+### Dots on your desktop (Windows)
 
-The optional configuration UI is a tiny page served directly by the daemon itself (`http://127.0.0.1:7898`) — open it in any browser only when you need to change a setting; it adds no runtime overhead when you don't.
+Five small dots float above your other windows and show what voicr is doing:
 
-It runs as a **background daemon** you control with a hotkey or a Unix socket. Hold `Ctrl+Space`, speak, release — the transcription is pasted directly into whatever window is focused. No switching apps. No clicking. Just talk.
+| Dots | Meaning |
+|---|---|
+| Breathing green | Ready |
+| Moving wave of colour | Listening |
+| Hopping blue | Transcribing |
+| Amber | Loading a model |
 
-```
-Hold Ctrl+Space → speak → release → text appears in your editor / terminal / browser
-```
+Drag them anywhere. Click them for a menu to start and stop, switch models or open the
+settings. A tray icon offers the same menu. Both can be turned off under **System**.
 
-Run **fully offline** with a local model, or add `--cloud` to route transcription through Groq, OpenAI, Sarvam, or a custom endpoint for near-instant results without downloading any model.
+## Get more out of it
 
----
+### One hotkey per language
 
-## Features
+Under **Hotkey → Per-language profiles**, click **+ Add profile**, press the keys and
+pick a model. For example, `Ctrl+Alt+H` for Hindi. The model loads while you speak, and
+`Ctrl+Space` keeps using your default model.
 
-- **Hold-to-talk hotkey** — configurable combo (`Ctrl+Space` by default), pastes into the active window automatically
-- **Desktop tray icon (Windows)** — animated status icon (idle pulse, red recording, transcribing spinner) and a quick menu for start/stop, model switching, settings, and quit
-- **Floating desktop badge (Windows)** — a draggable, always-on-top status badge; click/right-click for the same quick menu, drag anywhere and the position is remembered
-- **Per-language hotkeys** — bind extra combos to specific models (`ctrl+alt+h` → Hindi, `ctrl+alt+a` → Assamese); the model preloads while you speak
-- **Auto language routing** — an optional VoxLingua107 ECAPA detector listens ~1.5 s into the take and switches to the matching IndicConformer model while you keep speaking
-- **Vocabulary & snippets** — deterministic whole-word replacements such as `github => GitHub` or canned signature expansions, applied to local and cloud transcripts
-- **Daemon mode** — persistent background process, scriptable over a Unix socket with newline-delimited JSON
-- **Local Web UI** — token-protected dashboard (`http://127.0.0.1:7898`) with grouped categories and an Overview page showing live daemon state, loaded/default models, hotkeys, profiles, and routing status; per-language profile editor, vocabulary/snippet editor, detector download, and automatic restart when a setting needs one
-- **Per-take model routing** — profile and auto-routing choices apply to the current take only; the global hotkey always returns to your default model
-- **No clipped words or stray spaces** — the microphone stays warm with a 300 ms pre-roll and a tail flush; on Windows/macOS the trigger key is swallowed instead of typing into the focused app
-- **Multiple engines** — Parakeet, Moonshine (streaming), SenseVoice, GigaAM, IndicConformer, Whisper (including custom `.bin` auto-discovery)
-- **Multi-provider Cloud mode** — route transcription through **Groq**, **OpenAI**, **Sarvam AI**, or any custom OpenAI-compatible endpoint with dynamic model fetching
-- **Auto-start on login** — single-command or one-click toggle to automatically start voicr when logging into your desktop
-- **Multilingual paste** — auto-detects Unicode text and uses clipboard + Ctrl+V; ASCII text uses zero-latency keystroke typing
-- **Voice Activity Detection** — silence filtering for `--auto-stop` transcription mode
-- **Transcription history** — SQLite-backed log with search, export, and retention policies
-- **Fully offline option** — local inference, no API keys, no telemetry
-- **Single binary** — one file, no runtime dependencies, works on Linux / macOS / Windows
+### Vocabulary and snippets
 
----
-
-## What's new
-
-- **Redesigned Web UI** — grouped sidebar, an Overview dashboard with live daemon state, consistent section labels, and automatic save → restart → reload when a setting needs a fresh process.
-- **Per-language hotkeys** — bind a shortcut per model. Profile takes are per-take, so a profile no longer changes the model used by the default `Ctrl+Space`.
-- **Auto language routing** — a VoxLingua107 detector listens ~1.5 s into the take and switches to a downloaded IndicConformer model while you keep speaking; low-confidence takes keep the current model.
-- **Vocabulary & snippets** — deterministic whole-word replacements (`github => GitHub`, canned signatures) applied to local and cloud output, plus fuzzy custom words.
-- **Desktop status icons (Windows)** — a tray icon and a draggable floating badge with animated idle/recording/transcribing states and a shared quick menu.
-- **Cleaner audio** — warm microphone with a 300 ms pre-roll and tail flush; on Windows/macOS the hotkey trigger key is suppressed so `Ctrl+Space` no longer inserts spaces while you talk.
-
----
-
-## Installation
-
-### Download a pre-built binary
-
-Go to the [latest release](https://github.com/habitual69/voicr/releases/latest) and grab the binary for your platform.
-
-**Linux (x86_64)**
-```bash
-curl -L https://github.com/habitual69/voicr/releases/latest/download/voicr-linux-x86_64 -o voicr
-chmod +x voicr
-sudo mv voicr /usr/local/bin/
-```
-
-**macOS (Apple Silicon)**
-```bash
-curl -L https://github.com/habitual69/voicr/releases/latest/download/voicr-macos-arm64 -o voicr
-chmod +x voicr
-sudo mv voicr /usr/local/bin/
-```
-
-**macOS (Intel)**
-```bash
-curl -L https://github.com/habitual69/voicr/releases/latest/download/voicr-macos-x86_64 -o voicr
-chmod +x voicr
-sudo mv voicr /usr/local/bin/
-```
-
-**Windows (x86_64)**
-
-Download `voicr-windows-x86_64.exe`, rename it to `voicr.exe`, and move it to a folder in your `%PATH%` (e.g. `C:\Windows\System32\`).
-
-> **Note:** On Linux and macOS the daemon listens on a per-user Unix socket (`$XDG_RUNTIME_DIR/voicr/voicr.sock`, falling back to a per-user temp directory) with `0600` permissions. On Windows it uses the `\\.\pipe\voicr` named pipe, which only your account can open. If two people are logged in to the same PC, the second one needs a different name: `voicr daemon --socket \\.\pipe\voicr-second` and `voicr send ... --socket \\.\pipe\voicr-second`.
->
-> Each release includes a `SHA256SUMS` file to check downloads against.
-
-### Build from source
-
-Requires [Rust](https://rustup.rs/). The version is pinned in `rust-toolchain.toml`, and rustup installs it on the first build. (cargo 1.100 and later cannot build the current ONNX Runtime bindings.)
-
-The default build includes the CPU Whisper backend (whisper.cpp), which needs CMake and libclang for bindgen:
-
-```bash
-# Linux (Debian/Ubuntu)
-sudo apt-get install -y libasound2-dev pkg-config cmake libclang-dev
-
-# macOS
-xcode-select --install        # clang + libclang
-brew install cmake            # if not already installed
-
-# Windows
-# Install Visual Studio Build Tools (Desktop development with C++) and LLVM,
-# then set LIBCLANG_PATH to the LLVM bin directory (contains libclang.dll).
-
-git clone https://github.com/habitual69/voicr
-cd voicr
-cargo build --release
-# binary at: target/release/voicr
-```
-
-To build without CPU Whisper (and without the libclang/CMake requirement):
-```bash
-cargo build --release --no-default-features
-```
-
-The default build includes a CPU-only Whisper backend (whisper.cpp), so the multilingual Whisper models — including Hindi, Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Urdu, Assamese and Sindhi — run without a GPU.
-
-For Vulkan-accelerated Whisper on Linux/Windows (or Metal on macOS), build with the GPU backend:
-```bash
-cargo build --release --features whisper
-```
-This requires the Vulkan SDK (`libvulkan-dev` + `glslang-tools` on Ubuntu).
-
----
-
-## Quick Start
-
-```bash
-# 1. Download a model
-voicr model download parakeet-tdt-0.6b-v3
-
-# 2. Run — hold Ctrl+Space, speak, release
-voicr
-
-# 3. Or run as a daemon and control it from anywhere
-voicr daemon
-voicr send toggle        # start recording
-voicr send toggle        # stop and transcribe
-
-# 4. Open the Web UI at the address this prints
-voicr ui                 # http://127.0.0.1:7898/?token=...
-```
-
-On Windows the daemon also shows a tray icon and a floating desktop badge by default. Right-click either for Start/Stop, model switching, settings, and quit; drag the floating badge anywhere and its position is remembered. Both can be turned off under **System → Desktop icons**.
-
-> On Windows/macOS, holding `Ctrl+Space` no longer types spaces into the focused app: the trigger key is swallowed by the hotkey listener.
-
----
-
-## Guides
-
-### Desktop status icons (Windows)
-
-The daemon starts both desktop helpers by default. Enable or disable each under **System → Desktop icons** (saving restarts the daemon automatically).
-
-**Tray icon** — in the notification area (Windows 11 may hide new icons in the overflow; pin it to keep it visible):
-- double-click → open the Web UI
-- right-click → Start/Stop, Model submenu, Open settings, Quit voicr
-
-**Floating badge** — an always-on-top circle you can place anywhere:
-- green pulse = idle · red pulse = recording · blue spinner = transcribing · amber = model loading
-- drag with the left mouse button to move it; the position is saved to `[float] x/y`
-- left-click or right-click (without dragging) → quick menu
-- **Hide floating icon** in its menu turns it off; re-enable it in System
-- clicks outside the circle pass through to whatever is underneath
-
-Both helpers are currently Windows-only; Linux and macOS use the Web UI.
-
-### Per-language hotkeys
-
-1. Open the Web UI → **Hotkey**.
-2. Under **Per-language profiles**, click **+ Add profile**.
-3. Click the shortcut box and press the keys you want to hold (for example `Ctrl+Alt+H`), then pick the model (for example `indicconformer-120m-hi`).
-4. Press **Save**. The daemon restarts automatically.
-
-Hold the profile combo to record with that model. The choice is per-take: the next global `Ctrl+Space` take returns to your default model. A profile cannot reuse the global combo; duplicates are ignored with a warning.
-
-### Vocabulary & snippets
-
-Open **Transcription → Whole-word replacements** and add one rule per line:
+Under **Transcription → Whole-word replacements**, add one rule per line:
 
 ```text
 github => GitHub
-voicr => Voicr
-my signature => Best regards, Arbind
+my signature => Best regards, Alex
 ```
 
-Matching is case-insensitive and whole-word; longer phrases win over shorter ones, and punctuation around a match is preserved. Write `\n` in the replacement to start a new line. Rules run last, on local and cloud transcripts alike, and insert their text exactly as written. **Fuzzy custom words** in the same card correct near-misses (`Voicr`, `IndicConformer`, `Parakeet`).
+Rules ignore case, match whole words and apply to local and cloud results. Write `\n`
+for a new line. **Fuzzy custom words** on the same page correct near misses of names
+and product terms.
 
-### Auto language routing
+### Automatic language detection
 
-1. Open **Transcription → Auto language detection**.
-2. Click **Download (22 MB)** to fetch the VoxLingua107 ECAPA detector (one time).
-3. Enable **Auto language detection**, set **Minimum confidence** (default `0.6`), and press **Save**.
-4. Download the per-language IndicConformer models you want it to route to.
+For Indian languages, voicr can notice what you speak about 1.5 seconds in and switch
+to the matching IndicConformer model while you continue.
 
-About 1.5 s into a take the detector runs. If the confidence clears the threshold and the matching `indicconformer-120m-<code>` model is downloaded, it switches while you keep speaking. The switch is per-take; your default model is unchanged. Low confidence leaves the current model alone.
+1. Under **Transcription → Auto language detection**, download the detector (22 MB).
+2. Turn detection on and save.
+3. Download the IndicConformer models for your languages.
 
-Caveats: closely related languages (Hindi/Urdu/Nepali, Assamese/Bengali) and very short clips can be confused, and VoxLingua107 has no Odia label. Use per-language hotkeys where precision matters.
+If the detector is not sure, your current model stays. Close relatives such as Hindi
+and Urdu, or Assamese and Bengali, can be confused, and Odia cannot be detected. Use a
+hotkey per language where that matters. TinyASR models detect the language themselves.
 
-You can check a file directly (download the detector first):
+### Cloud mode
 
-```bash
-voicr lid --file recording.wav
-```
+Prefer a cloud service? Under **Cloud**, pick a provider, enter your own API key and
+choose a model. Your audio is then sent to that provider.
 
-The detector is a utility model, not a transcriber — it does not appear in `voicr model list` and cannot be selected as the active model.
+| Provider | Models |
+|---|---|
+| **Groq** | `whisper-large-v3-turbo`, `whisper-large-v3` |
+| **OpenAI** | `whisper-1` |
+| **Sarvam AI** | `saaras:v3`, for Indian languages and English |
+| **Custom** | Any OpenAI-compatible `/audio/transcriptions` endpoint |
 
-### Automatic restarts and reloads
+<details>
+<summary><b>Set it up from the command line</b></summary>
 
-Saving a setting that needs a fresh process (hotkey combo/profiles, Web UI port, tray/float toggles) restarts the daemon automatically. The page waits for the new process, then reloads; a port change moves the page to the new port. The **Restart daemon** button remains as a manual fallback. Saving settings that are read live (VAD, vocabulary, thresholds, output) refreshes the form without a restart.
-
-Changes made with `voicr config set` and `voicr model set` reach a running daemon right away, except for those same settings that need a fresh process: for these, run `voicr send shutdown` and start the daemon again, or use the Web UI. After editing `config.toml` by hand, run `voicr send reload`.
-
----
-
-## Cloud Mode (Groq, OpenAI, Sarvam AI, Custom)
-
-Skip local model downloads and route transcription through cloud APIs for near-instant latency and high accuracy:
-
-- **⚡ Groq:** Ultra-fast inference with `whisper-large-v3-turbo` or `whisper-large-v3`.
-- **🟩 OpenAI:** Standard cloud transcription with `whisper-1`.
-- **🇮🇳 Sarvam AI:** Optimized transcription for Indian languages and English using `saaras:v3`.
-- **⚙️ Custom:** Any OpenAI-compatible `/audio/transcriptions` endpoint (e.g. self-hosted vLLM or LocalAI).
-
-### Setup via Web UI
-Open the Web UI (`http://127.0.0.1:7898`) while the daemon is running, head to the **Cloud** tab, select your provider, enter your API key, and click **"Fetch Models"** to automatically load available models.
-
-### Setup via CLI
 ```bash
 # Choose provider: groq, openai, sarvam, or custom
 voicr config set cloud.provider groq
@@ -272,179 +215,43 @@ voicr config set cloud.model saaras:v3
 voicr config set cloud.enabled true
 ```
 
-**Use:**
-```bash
-voicr --cloud                          # hold-to-talk, cloud transcription
-voicr --cloud hotkey                   # hotkey mode via cloud
-voicr --cloud daemon                   # daemon mode via cloud
-voicr --cloud transcribe               # one-shot via cloud
-```
+`voicr --cloud`, `voicr --cloud daemon` and `voicr --cloud transcribe` use the cloud
+for that run only.
 
----
-
-## Commands
-
-### Default mode
-
-```bash
-voicr          # hold-to-talk with auto-paste (Ctrl+Space)
-```
-
-On first run, voicr downloads the recommended model automatically. After that, just hold the hotkey and speak.
-
-### `voicr daemon`
-
-Starts a background daemon that listens on a Unix socket (or named pipe) for commands. The command returns once the daemon is running, and reports an error if it could not start. Only one daemon can run per socket.
-
-```bash
-voicr daemon                          # default per-user socket (see below)
-voicr daemon --socket /run/voicr.sock # custom socket path
-voicr daemon --foreground             # stay attached to the terminal
-```
-
-The daemon loads the configured model at startup, then waits for commands. Transcription results are broadcast to all connected clients. With `--foreground` they are also printed to stdout (useful for piping). The background daemon writes its messages, but never what you said, to `daemon.log` in the data directory.
-
-If a transcription fails, for example because the cloud provider cannot be reached, the recording is kept in the history as "(transcription failed, recording kept)", so nothing you said is lost.
-
-### `voicr send <command>`
-
-Sends a command to a running daemon.
-
-```bash
-voicr send start           # start recording
-voicr send stop            # stop recording and transcribe
-voicr send toggle          # start if idle, stop if recording
-voicr send cancel          # cancel recording without transcribing
-voicr send status          # query current state
-voicr send reload          # re-read the config file
-voicr send shutdown        # shut the daemon down
-
-# wait for and print the result
-voicr send toggle --wait
-```
-
-### `voicr transcribe`
-
-One-shot: record from microphone, transcribe, print result.
-
-```bash
-voicr transcribe                      # record until Ctrl+C (5 min safety cap)
-voicr transcribe --duration 10        # stop after 10 seconds
-voicr transcribe --auto-stop          # stop when you stop speaking
-voicr transcribe --no-vad             # disable silence filtering
-voicr transcribe --file audio.wav     # transcribe a WAV file
-voicr transcribe --output result.txt  # save to file instead of stdout
-```
-
-### `voicr hotkey`
-
-Push-to-talk mode with a custom hotkey combo.
-
-```bash
-voicr hotkey                          # uses configured combo
-voicr hotkey --combo "alt+shift+r"    # override combo
-voicr hotkey --no-paste               # print to stdout instead of pasting
-```
-
-### `voicr lid`
-
-Identify the spoken language in a WAV file with the VoxLingua107 detector.
-
-Download the detector once from the Web UI (**Transcription → Auto language detection → Download**), then:
-
-```bash
-voicr lid --file recording.wav        # prints the top languages and confidence
-```
-
-The detector is a utility model, not a transcriber; it is hidden from `voicr model list` and cannot be selected with `voicr model set`.
-
-### `voicr model`
-
-```bash
-voicr model list                      # list all models with status
-voicr model download <id>             # download a model
-voicr model set <id>                  # set as active model
-voicr model delete <id>               # delete a downloaded model
-voicr model info <id>                 # show model details
-```
-
-### `voicr config`
-
-```bash
-voicr config show                     # print current config
-voicr config set <key> <value>        # update a setting
-voicr config path                     # print config file location
-```
-
-### `voicr history`
-
-```bash
-voicr history list                    # list recent transcriptions
-voicr history list --limit 50         # show more entries
-voicr history get <id>                # show full text of an entry
-voicr history save <id>               # toggle saved/starred status
-voicr history delete <id>             # delete an entry
-voicr history export                  # export all history as JSON
-voicr history export --output out.json
-```
-
-### `voicr ui`
-
-```bash
-voicr ui                              # print the Web UI address, including its access token
-```
-
-### `voicr devices`
-
-```bash
-voicr devices                         # list audio input/output devices
-```
-
-### `voicr autostart`
-
-Manage automatic startup on system login:
-
-```bash
-voicr autostart enable                # enable launch on system login
-voicr autostart disable               # disable launch on system login
-voicr autostart status                # print current autostart status
-```
-
----
-
-## Web Configuration UI
-
-When the daemon is running, voicr serves a dark, console-style configuration dashboard locally at:
-
-```
-http://127.0.0.1:7898
-```
-
-> **Access token required.** Every route — the page itself and all `/api/*` endpoints — needs the token: open the URL printed by `voicr ui` (the token is also stored in `ui_token` inside the voicr data directory with owner-only permissions). Without it you get a 401. The token is never written to the log.
-
-The dashboard is a single self-contained page served directly from the binary: all styles are precompiled and inlined, so it renders identically with no internet access (fonts load as a progressive enhancement).
-
-The sidebar is grouped into **Workspace**, **Recognition**, **Capture**, **Text & delivery**, and **Services & system**. A new **Overview** page shows the live daemon state (idle / recording / transcribing), the loaded and default models, the global hotkey, language profiles, and auto-routing status, with shortcuts into each category. A live status pill in the header is fed by `/api/status`.
-
-- **Model** — a model gallery with per-model status badges (Loaded / Ready on disk / Downloading / Not downloaded), architecture captions, disk sizes, a live search filter, and explicit **Download / Switch to** buttons. A **Local | Cloud** banner on the same page toggles the active transcription mode
-- **Hotkey / Audio / Transcription / Output / History** — settings cards with hints for every option. **Hotkey** also has a per-language profile editor (click-to-record shortcut + model picker), and **Transcription** has the vocabulary/snippet editor (`heard phrase => replacement`), fuzzy custom words, and the auto-language-detection card (toggle, confidence, detector download). The **History** page also lists recent transcriptions (search, audio playback, star, delete) backed by `/api/history`
-- **Downloads & retention** — every transcription made in daemon, hotkey, or one-shot mode is archived to the local SQLite history when `history.enabled` is on. Model downloads are checked against known SHA-256 checksums, retried after an interruption, and can be cancelled
-- **Cloud** — provider selection (Groq, OpenAI, Sarvam AI, Custom) with API keys and dynamic **Fetch Models**
-- **System** — autostart-on-login toggle, the Web UI port, and toggles for the tray icon and floating desktop badge
-
-Changes are staged in the browser; press **Save** (or `Ctrl+S`) to write them. Only the settings you changed are written. Settings that need a fresh process restart the daemon automatically, and the page reloads (or moves to the new Web UI port) once the replacement is up. The **Restart daemon** button remains as a manual override. Model selection applies instantly — the daemon preloads the chosen model in the background so the next hotkey press does not wait for a load.
-
-Auto language detection uses the VoxLingua107 ECAPA detector (~22 MB, downloaded separately). It analyzes the take while you speak and switches only when the confidence clears the threshold and the matching per-language model is already downloaded; otherwise the current model stays. Closely related languages (Hindi/Urdu/Nepali, Assamese/Bengali) and very short clips can be confused — use per-language profiles where precision matters. Odia has no detector label, so it cannot be auto-routed.
-
-Per-language profiles let one key be bound per model (for example `ctrl+alt+h` → Hindi, `ctrl+alt+a` → Assamese). Pressing a profile combo selects and preloads that model while the take is being recorded, so the model load overlaps with speech instead of delaying the result.
-
-Vocabulary replacements are deterministic, case-insensitive, whole-word phrase swaps applied to local and cloud transcripts alike: `github => GitHub`, `my signature => Best regards, Arbind`. Longer phrases win over shorter ones, and punctuation around a match is preserved.
-
-The daemon keeps the microphone stream warm between takes with a 300 ms pre-roll and a short tail flush on release, so the first and last words are not clipped by hotkey latency. A change to the configured input device is picked up on the next recording.
-
----
+</details>
 
 ## Models
+
+Which one should you pick?
+
+| You want | Model | Size |
+|---|---|---|
+| The best start: English and 24 other European languages | `parakeet-tdt-0.6b-v3` ⭐ default | 478 MB |
+| Speed and low memory use | `tinyasr-*`, by language | 36–46 MB |
+| Hindi, Tamil, Bengali and 9 more Indian languages | `indicconformer-120m-*` | 470 MB each |
+| The lightest English model | `moonshine-tiny-streaming-en` | 31 MB |
+| Any other language | `small` or `turbo` (Whisper) | 487 MB / 1.6 GB |
+
+```bash
+voicr model list
+voicr model download tinyasr-en-es-it-pt
+voicr model set tinyasr-en-es-it-pt
+```
+
+All of them run on the CPU. Downloads are checked against known checksums.
+
+**Parakeet V3 or TinyASR?** Measured on one Windows PC with 30 short English clips:
+
+| | Parakeet V3 | TinyASR |
+|---|---|---|
+| Typical time per clip | 0.67 s | **0.17 s** |
+| Peak memory | 888 MB | **126 MB** |
+| Words wrong | **3.3%** | 6.7% |
+
+<details>
+<summary><b>All models</b></summary>
+
+<br>
 
 | ID | Name | Size | Languages | Notes |
 |----|------|------|-----------|-------|
@@ -469,55 +276,173 @@ The daemon keeps the microphone stream warm between takes with a 300 ms pre-roll
 | `medium` | Whisper Medium | 492 MB | 100+ | Higher accuracy, slower |
 | `large` | Whisper Large | 1100 MB | 100+ | Max accuracy, slow |
 | `turbo` | Whisper Turbo | 1600 MB | 100+ | Balanced large variant |
+| `tinyasr-*` | TinyASR | 36–46 MB | 1–6 per model | 38 small, fast models; [see below](#tinyasr-small-and-fast) |
 | `breeze-asr` | Breeze ASR | 1080 MB | ZH-TW / EN | Taiwanese Mandarin specialist |
 
-⭐ Recommended starting point. Whisper runs on CPU by default (no GPU needed); `--features whisper` adds Vulkan/Metal acceleration. Whisper supports 100+ languages including Hindi, Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Urdu, Assamese and Sindhi.
+Whisper models also cover Hindi, Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada,
+Malayalam, Punjabi, Urdu, Assamese and Sindhi, but IndicConformer is the better choice
+where it exists. Your own Whisper `.bin` files are found if you put them in the models
+folder.
 
-The `moonshine-tiny*` models are CPU-only ONNX models (106–144 MB on disk) and are intended for low-spec machines: 8 GB of RAM and no GPU is sufficient. They are language-specific, so pick the model matching the speech (EN, AR, ZH, JA, KO, UK, or VI). They are downloaded as a small ONNX encoder/decoder pair plus a tokenizer, not a single archive.
+</details>
 
-For **Hindi, Bengali, Gujarati, Kannada, Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu, Urdu and Assamese**, use **IndicConformer 120M** (recommended): fast CPU-only CTC models, ~470 MB each, about **0.6 s for a 12 s clip** and ~630 MB RAM. Whisper Small is a fallback for languages not covered by IndicConformer; Whisper Tiny/Base are faster but less accurate, and Base may render Hindi in Urdu script.
+<details>
+<summary><b>IndicConformer: 12 Indian languages</b></summary>
 
-### IndicConformer 120M (recommended for Indian languages)
+<br>
 
-Per-language CPU-only CTC models. Download only the language you need:
+About 0.6 s for a 12 s clip, and about 630 MB of memory.
 
-| ID | Language |
-|----|----------|
-| `indicconformer-120m-as` | Assamese |
-| `indicconformer-120m-bn` | Bengali |
-| `indicconformer-120m-gu` | Gujarati |
-| `indicconformer-120m-hi` | Hindi |
-| `indicconformer-120m-kn` | Kannada |
-| `indicconformer-120m-ml` | Malayalam |
-| `indicconformer-120m-mr` | Marathi |
-| `indicconformer-120m-or` | Odia |
-| `indicconformer-120m-pa` | Punjabi |
-| `indicconformer-120m-ta` | Tamil |
-| `indicconformer-120m-te` | Telugu |
-| `indicconformer-120m-ur` | Urdu |
+| ID | Language | ID | Language |
+|---|---|---|---|
+| `indicconformer-120m-as` | Assamese | `indicconformer-120m-mr` | Marathi |
+| `indicconformer-120m-bn` | Bengali | `indicconformer-120m-or` | Odia |
+| `indicconformer-120m-gu` | Gujarati | `indicconformer-120m-pa` | Punjabi |
+| `indicconformer-120m-hi` | Hindi | `indicconformer-120m-ta` | Tamil |
+| `indicconformer-120m-kn` | Kannada | `indicconformer-120m-te` | Telugu |
+| `indicconformer-120m-ml` | Malayalam | `indicconformer-120m-ur` | Urdu |
+
+</details>
+
+<a id="tinyasr-small-and-fast"></a>
+<details>
+<summary><b>TinyASR: 38 small and fast models</b></summary>
+
+<br>
+
+A model with several languages follows `transcription.language` if it knows that
+language, and otherwise detects which of its own languages you speak. If it guesses
+wrong on very short phrases, set the language.
+
+| ID | Languages | Size |
+|----|-----------|------|
+| `tinyasr-am` | Amharic | 43 MB |
+| `tinyasr-ar` | Arabic | 37 MB |
+| `tinyasr-be` | Belarusian | 43 MB |
+| `tinyasr-bg-sr-hr-bs-sl-mk` | Bulgarian, Serbian, Croatian, Bosnian, Slovenian, Macedonian | 43 MB |
+| `tinyasr-bn` | Bengali | 42 MB |
+| `tinyasr-el` | Greek | 42 MB |
+| `tinyasr-en-es-it-pt` | English, Spanish, Italian, Portuguese | 38 MB |
+| `tinyasr-en-fa` | English, Persian | 36 MB |
+| `tinyasr-en-km` | English, Khmer | 36 MB |
+| `tinyasr-en-ru-uk` | English, Russian, Ukrainian | 39 MB |
+| `tinyasr-fa` | Persian | 42 MB |
+| `tinyasr-fr-de` | French, German | 38 MB |
+| `tinyasr-gu-bn-pa-si-or-as` | Gujarati, Bengali, Punjabi, Sinhala, Odia, Assamese | 44 MB |
+| `tinyasr-he` | Hebrew | 44 MB |
+| `tinyasr-hi-mr-ur` | Hindi, Marathi, Urdu | 38 MB |
+| `tinyasr-hu-fi-et` | Hungarian, Finnish, Estonian | 44 MB |
+| `tinyasr-id-ms` | Indonesian, Malay | 37 MB |
+| `tinyasr-ja` | Japanese | 45 MB |
+| `tinyasr-ka-hy` | Georgian, Armenian | 43 MB |
+| `tinyasr-kk-ky` | Kazakh, Kyrgyz | 44 MB |
+| `tinyasr-ko` | Korean | 44 MB |
+| `tinyasr-ku` | Kurdish | 43 MB |
+| `tinyasr-lt-lv` | Lithuanian, Latvian | 43 MB |
+| `tinyasr-mn` | Mongolian | 43 MB |
+| `tinyasr-my` | Burmese | 42 MB |
+| `tinyasr-nl-sv-no-da-is-af` | Dutch, Swedish, Norwegian, Danish, Icelandic, Afrikaans | 44 MB |
+| `tinyasr-pl-cs-sk` | Polish, Czech, Slovak | 38 MB |
+| `tinyasr-ro-sq` | Romanian, Albanian | 43 MB |
+| `tinyasr-ta-te-kn-ml` | Tamil, Telugu, Kannada, Malayalam | 45 MB |
+| `tinyasr-tg` | Tajik | 43 MB |
+| `tinyasr-th-lo` | Thai, Lao | 43 MB |
+| `tinyasr-tk` | Turkmen | 43 MB |
+| `tinyasr-tr-az` | Turkish, Azerbaijani | 37 MB |
+| `tinyasr-tt-ba` | Tatar, Bashkir | 44 MB |
+| `tinyasr-uz` | English, Uzbek | 40 MB |
+| `tinyasr-vi` | Vietnamese | 43 MB |
+| `tinyasr-yue` | Cantonese | 46 MB |
+| `tinyasr-zh` | Chinese | 43 MB |
+
+</details>
+
+Models are stored in `%LOCALAPPDATA%\voicr\models` on Windows,
+`~/.local/share/voicr/models` on Linux and
+`~/Library/Application Support/voicr/models` on macOS.
+
+## Reference
+
+<details>
+<summary><b>Commands</b></summary>
+
+<br>
+
+| Command | What it does |
+|---|---|
+| `voicr` | Hold to talk in this terminal, with automatic setup |
+| `voicr daemon` | Run in the background. `--foreground` stays attached, `--socket` uses another address |
+| `voicr send <command>` | Control the running daemon |
+| `voicr transcribe` | Record or read a WAV file once and print the text |
+| `voicr hotkey` | Hold to talk with `--combo "alt+shift+r"` or `--no-paste` |
+| `voicr model` | List, download, choose and delete models |
+| `voicr config` | `show`, `set <key> <value>`, or `path` |
+| `voicr history` | List, read, star, delete and export past transcriptions |
+| `voicr ui` | Print the address of the settings page |
+| `voicr devices` | List microphones |
+| `voicr lid --file audio.wav` | Identify the language in a WAV file |
+| `voicr autostart` | `enable`, `disable` or `status` |
+| `voicr setup` | Go through the first-time setup again |
+
+**Control the daemon**
 
 ```bash
-voicr model download indicconformer-120m-hi
-voicr model set indicconformer-120m-hi
+voicr send start           # start recording
+voicr send stop            # stop recording and transcribe
+voicr send toggle          # start if idle, stop if recording
+voicr send cancel          # cancel recording without transcribing
+voicr send status          # query current state
+voicr send reload          # re-read the config file
+voicr send shutdown        # shut the daemon down
+
+# wait for and print the result
+voicr send toggle --wait
 ```
 
-Models are derived from AI4Bharat's IndicConformer (MIT); the ONNX conversions are by `sulabhkatiyar` and licensed **CC-BY-4.0** — attribution is required when redistributing them.
+**Transcribe once**
 
-Models are stored in `~/.local/share/voicr/models/` on Linux (`~/Library/Application Support/voicr/models/` on macOS) or `%LOCALAPPDATA%\voicr\models\` (Windows).
-
----
-
-## Configuration
-
-Config file location:
 ```bash
-voicr config path
-# ~/.config/voicr/config.toml  (Linux)
-# ~/Library/Application Support/voicr/config.toml  (macOS)
-# %APPDATA%\voicr\config.toml  (Windows)
+voicr transcribe                      # record until Ctrl+C (5 min safety cap)
+voicr transcribe --duration 10        # stop after 10 seconds
+voicr transcribe --auto-stop          # stop when you stop speaking
+voicr transcribe --no-vad             # disable silence filtering
+voicr transcribe --file audio.wav     # transcribe a WAV file
+voicr transcribe --output result.txt  # save to file instead of stdout
 ```
 
-The environment variables `VOICR_CONFIG_DIR` and `VOICR_DATA_DIR` override the config directory and the directory for models, history and recordings.
+**Models**
+
+```bash
+voicr model list                      # list all models with status
+voicr model download <id>             # download a model
+voicr model set <id>                  # set as active model
+voicr model delete <id>               # delete a downloaded model
+voicr model info <id>                 # show model details
+```
+
+**History**
+
+```bash
+voicr history list                    # list recent transcriptions
+voicr history list --limit 50         # show more entries
+voicr history get <id>                # show full text of an entry
+voicr history save <id>               # toggle saved/starred status
+voicr history delete <id>             # delete an entry
+voicr history export                  # export all history as JSON
+voicr history export --output out.json
+```
+
+</details>
+
+<details>
+<summary><b>Configuration file</b></summary>
+
+<br>
+
+`voicr config path` prints where it is: `%APPDATA%\voicr\config.toml` on Windows,
+`~/.config/voicr/config.toml` on Linux and
+`~/Library/Application Support/voicr/config.toml` on macOS. `VOICR_CONFIG_DIR` and
+`VOICR_DATA_DIR` override the folders for settings and for models and history.
 
 Full config with defaults:
 ```toml
@@ -554,7 +479,7 @@ to = "GitHub"
 
 [[transcription.replacements]]
 from = "my signature"
-to = "Best regards, Arbind"
+to = "Best regards, Alex"
 
 [history]
 enabled = true                  # save transcriptions to local SQLite database
@@ -608,7 +533,7 @@ sarvam_api_key = ""             # dashboard.sarvam.ai
 custom_api_key = ""             # for a custom OpenAI-compatible endpoint
 ```
 
-### Common config examples
+**Common changes**
 
 ```bash
 # Set active model
@@ -650,15 +575,25 @@ voicr config set float.enabled false
 # Replacements and profiles are arrays; edit them in the Web UI or config.toml.
 ```
 
-> A running daemon picks up `voicr config set` changes immediately, except for the hotkeys, the Web UI port and the desktop icons. For those, restart it with `voicr send shutdown` and `voicr daemon`, or use the Web UI, which restarts it automatically.
+A running daemon picks up `voicr config set` right away, except for hotkeys, the port of
+the settings page and the desktop icons. For those, run `voicr send shutdown` and
+`voicr daemon`, or use the settings page. After editing the file by hand, run
+`voicr send reload`.
 
----
+</details>
 
-## Daemon protocol
+<a id="daemon-protocol"></a>
+<details>
+<summary><b>Daemon protocol and integrations</b></summary>
 
-The daemon speaks newline-delimited JSON over a Unix socket (or named pipe). Any number of clients can connect simultaneously — events are broadcast to all. A client that stops reading is disconnected once 256 events are waiting for it.
+<br>
 
-### Commands (client → daemon)
+The daemon speaks newline-delimited JSON over a Unix socket
+(`$XDG_RUNTIME_DIR/voicr/voicr.sock`, or a per-user temporary folder) or the Windows
+named pipe `\\.\pipe\voicr`. Only your own account can connect. Events go to every
+client, and a client that stops reading is disconnected once 256 events are waiting.
+
+**Commands (client → daemon)**
 
 ```json
 {"cmd":"start"}
@@ -672,7 +607,7 @@ The daemon speaks newline-delimited JSON over a Unix socket (or named pipe). Any
 {"cmd":"shutdown"}
 ```
 
-### Events (daemon → clients)
+**Events (daemon → clients)**
 
 ```json
 {"type":"recording","state":"started"}
@@ -689,8 +624,6 @@ The daemon speaks newline-delimited JSON over a Unix socket (or named pipe). Any
 {"type":"error","message":"..."}
 {"type":"shutdown"}
 ```
-
-### Integrations
 
 **Auto-type transcriptions (X11)** — replace the socket path with the one the
 daemon prints at startup (default: `$XDG_RUNTIME_DIR/voicr/voicr.sock`).
@@ -714,9 +647,13 @@ super + space
 voicr transcribe | llm "answer concisely:"
 ```
 
----
+If two people are logged in to the same Windows PC, the second one needs another name:
+`voicr daemon --socket \\.\pipe\voicr-second`, and the same option for `voicr send`.
 
-## Autostart (systemd)
+</details>
+
+<details>
+<summary><b>Run as a systemd service (Linux)</b></summary>
 
 ```ini
 # ~/.config/systemd/user/voicr.service
@@ -725,8 +662,7 @@ Description=voicr speech-to-text daemon
 After=sound.target
 
 [Service]
-ExecStart=/usr/local/bin/voicr daemon --foreground
-# For cloud mode: ExecStart=/usr/local/bin/voicr --cloud daemon --foreground
+ExecStart=%h/.local/bin/voicr daemon --foreground
 Restart=on-failure
 RestartSec=5
 
@@ -736,11 +672,59 @@ WantedBy=default.target
 
 ```bash
 systemctl --user enable --now voicr
-systemctl --user status voicr
 ```
 
----
+</details>
+
+<details>
+<summary><b>Build from source</b></summary>
+
+<br>
+
+You need [Rust](https://rustup.rs/), CMake and libclang. The Rust version is pinned in
+`rust-toolchain.toml` and installed on the first build.
+
+```bash
+# Debian/Ubuntu
+sudo apt-get install -y libasound2-dev libxtst-dev libevdev-dev pkg-config cmake libclang-dev
+
+# macOS
+xcode-select --install && brew install cmake
+
+# Windows: install Visual Studio Build Tools (Desktop development with C++), CMake
+# and LLVM, then set LIBCLANG_PATH to the LLVM bin folder.
+
+git clone https://github.com/habitual69/voicr
+cd voicr
+cargo build --release        # target/release/voicr
+```
+
+| Option | Effect |
+|---|---|
+| `--no-default-features` | Leaves out Whisper, so CMake and libclang are not needed |
+| `--features whisper` | Whisper on the GPU: Metal on macOS, Vulkan elsewhere (needs the Vulkan SDK) |
+
+</details>
+
+## Privacy and security
+
+- Local mode needs no internet connection once a model is downloaded.
+- voicr collects nothing. Its log never contains what you said.
+- The settings page listens on `127.0.0.1` only and requires a token.
+- History and recordings stay in your user folder. You choose how long to keep them, or
+  turn them off under **History**.
+
+## Contributing
+
+Bug reports and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md)
+and the [architecture overview](docs/ARCHITECTURE.md). Changes are listed in the
+[changelog](CHANGELOG.md).
 
 ## License
 
-MIT
+voicr is released under the [MIT License](LICENSE).
+
+- **TinyASR:** the models and the [tinyasr](https://github.com/dkaraush/tinyasr) library,
+  included in `vendor/tinyasr`, are licensed under Apache-2.0.
+- **IndicConformer:** the models come from AI4Bharat (MIT), in ONNX conversions by
+  `sulabhkatiyar` (CC-BY-4.0, attribution required).
