@@ -1,0 +1,5 @@
+# Bash cannot run scripts with CRLF line endings.
+*.sh text eol=lf
+
+# Third-party source, kept byte for byte.
+vendor/** -text linguist-vendored
