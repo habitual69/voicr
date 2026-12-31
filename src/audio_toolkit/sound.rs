@@ -1,8 +1,8 @@
 //! Feedback sounds — short synthesized tones played via cpal.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample};
 use log::warn;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Which feedback sound to play.
 #[derive(Clone, Copy)]
@@ -23,45 +23,51 @@ pub fn play(sound: Sound) {
     });
 }
 
-fn play_blocking(sound: Sound) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+type SoundResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn play_blocking(sound: Sound) -> SoundResult<()> {
     let host = crate::audio_toolkit::get_cpal_host();
     let device = host.default_output_device().ok_or("no output device")?;
 
     let config = device.default_output_config()?;
     let sample_rate = config.sample_rate().0 as f32;
-    let channels = config.channels() as usize;
-
-    // Generate samples
     let samples = generate(sound, sample_rate);
-    let total = samples.len() * channels;
-    let cursor = AtomicUsize::new(0);
 
-    let stream = device.build_output_stream(
-        &config.into(),
-        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+    // Playback time plus a small margin for the device buffer.
+    let duration_ms = (samples.len() as f64 / sample_rate as f64 * 1000.0) as u64 + 30;
+
+    let format = config.sample_format();
+    let config = config.into();
+    let stream = match format {
+        SampleFormat::F32 => build_stream::<f32>(&device, &config, samples)?,
+        SampleFormat::I16 => build_stream::<i16>(&device, &config, samples)?,
+        SampleFormat::U16 => build_stream::<u16>(&device, &config, samples)?,
+        SampleFormat::I32 => build_stream::<i32>(&device, &config, samples)?,
+        other => return Err(format!("unsupported output format {other}").into()),
+    };
+    stream.play()?;
+    std::thread::sleep(std::time::Duration::from_millis(duration_ms));
+
+    Ok(())
+}
+
+fn build_stream<T: SizedSample + FromSample<f32>>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    samples: Vec<f32>,
+) -> SoundResult<cpal::Stream> {
+    let channels = config.channels as usize;
+    let mut samples = samples.into_iter();
+    Ok(device.build_output_stream(
+        config,
+        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
             for frame in data.chunks_mut(channels) {
-                let pos = cursor.fetch_add(1, Ordering::Relaxed);
-                let val = if pos < samples.len() {
-                    samples[pos]
-                } else {
-                    0.0
-                };
-                for sample in frame.iter_mut() {
-                    *sample = val;
-                }
+                frame.fill(T::from_sample(samples.next().unwrap_or(0.0)));
             }
         },
         |e| warn!("sound stream error: {}", e),
         None,
-    )?;
-
-    stream.play()?;
-
-    // Wait for playback to finish + a small buffer
-    let duration_ms = (total as f64 / sample_rate as f64 * 1000.0) as u64 + 30;
-    std::thread::sleep(std::time::Duration::from_millis(duration_ms));
-
-    Ok(())
+    )?)
 }
 
 fn generate(sound: Sound, sample_rate: f32) -> Vec<f32> {

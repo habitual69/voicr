@@ -5,9 +5,11 @@ use crate::managers::indic_conformer::IndicConformerEngine;
 use crate::managers::model::{EngineType, ModelManager};
 #[cfg(all(feature = "whisper-cpu", not(feature = "whisper")))]
 use crate::managers::whisper_cpu::WhisperCpuEngine;
+use crate::sync::LockExt;
 use anyhow::Result;
 use log::{debug, error, info, warn};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -79,7 +81,6 @@ enum WorkerCommand {
         model_id: String,
         reply: mpsc::SyncSender<Result<()>>,
     },
-    Unload(mpsc::SyncSender<Result<()>>),
     Transcribe {
         audio: Vec<f32>,
         /// Model to use for this take only. `None` = the configured model.
@@ -101,10 +102,10 @@ struct Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         {
-            let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = self.tx.locked();
             let _ = tx.send(WorkerCommand::Shutdown);
         }
-        let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let handle = self.handle.locked().take();
         if let Some(handle) = handle {
             let _ = handle.join();
         }
@@ -115,7 +116,7 @@ impl Drop for Worker {
 pub struct TranscriptionManager {
     worker: Arc<Worker>,
     current_model_id: Arc<Mutex<Option<String>>>,
-    model_loaded: Arc<AtomicBool>,
+    model_loading: Arc<AtomicBool>,
 }
 
 impl TranscriptionManager {
@@ -126,15 +127,16 @@ impl TranscriptionManager {
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let current_model_id = Arc::new(Mutex::new(None));
-        let model_loaded = Arc::new(AtomicBool::new(false));
+        let model_loading = Arc::new(AtomicBool::new(false));
 
         let state = WorkerState {
             engine: None,
             current_model: None,
             current_model_id: current_model_id.clone(),
-            model_loaded: model_loaded.clone(),
+            model_loading: model_loading.clone(),
             model_manager,
             config,
+            data_dir: crate::paths::data_dir()?,
             status_cb,
             last_activity: Instant::now(),
         };
@@ -149,7 +151,7 @@ impl TranscriptionManager {
                 handle: Mutex::new(Some(handle)),
             }),
             current_model_id,
-            model_loaded,
+            model_loading,
         })
     }
 
@@ -161,7 +163,7 @@ impl TranscriptionManager {
     {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
-            let tx = self.worker.tx.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = self.worker.tx.locked();
             tx.send(build(reply_tx))
                 .map_err(|_| anyhow::anyhow!("Transcription worker is not running"))?;
         }
@@ -184,25 +186,17 @@ impl TranscriptionManager {
         self.send_command(move |reply| WorkerCommand::Load { model_id, reply })
     }
 
-    /// Unload the current model and release its resources.
-    #[allow(dead_code)]
-    pub fn unload_model(&self) -> Result<()> {
-        self.send_command(WorkerCommand::Unload)
-    }
-
-    #[allow(dead_code)]
-    pub fn is_model_loaded(&self) -> bool {
-        self.model_loaded.load(Ordering::Relaxed)
+    /// True only while a model is being read into memory. An idle daemon with no
+    /// model (unloaded after a timeout, or in cloud mode) is not loading.
+    pub fn is_model_loading(&self) -> bool {
+        self.model_loading.load(Ordering::Relaxed)
     }
 
     pub fn get_current_model(&self) -> Option<String> {
-        self.current_model_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.current_model_id.locked().clone()
     }
 
-    /// Transcribe audio. The worker serializes calls, so concurrent callers are
+    /// Transcribe audio with the configured model. The worker serializes calls, so concurrent callers are
     /// queued rather than racing for the engine.
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
         self.transcribe_with_model(audio, None)
@@ -226,9 +220,11 @@ struct WorkerState {
     engine: Option<LoadedEngine>,
     current_model: Option<String>,
     current_model_id: Arc<Mutex<Option<String>>>,
-    model_loaded: Arc<AtomicBool>,
+    model_loading: Arc<AtomicBool>,
     model_manager: Arc<ModelManager>,
     config: Arc<Mutex<Config>>,
+    /// Where `history.db` and `recordings/` live.
+    data_dir: PathBuf,
     status_cb: Option<StatusCallback>,
     last_activity: Instant,
 }
@@ -259,10 +255,6 @@ impl WorkerState {
             }
             WorkerCommand::Load { model_id, reply } => {
                 let result = self.guard(|state| state.ensure_loaded_for(&model_id));
-                let _ = reply.send(result);
-            }
-            WorkerCommand::Unload(reply) => {
-                let result = self.guard(|state| state.unload_internal());
                 let _ = reply.send(result);
             }
             WorkerCommand::Transcribe {
@@ -309,11 +301,7 @@ impl WorkerState {
         }
         self.engine = None;
         self.current_model = None;
-        self.model_loaded.store(false, Ordering::Relaxed);
-        *self
-            .current_model_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.current_model_id.locked() = None;
         self.notify(ModelStatus::Error {
             model_id: String::new(),
             message: format!("Engine panicked: {}", message),
@@ -329,8 +317,8 @@ impl WorkerState {
 
     fn ensure_loaded(&mut self) -> Result<()> {
         let (is_cloud, selected) = {
-            let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
-            (cfg.cloud.enabled, cfg.model.selected.clone())
+            let cfg = self.config.locked();
+            (cfg.cloud.active(), cfg.model.selected.clone())
         };
 
         if is_cloud {
@@ -338,6 +326,9 @@ impl WorkerState {
         }
 
         if self.engine.is_some() && self.current_model.as_deref() == Some(selected.as_str()) {
+            // Someone is about to use the model: restart the idle timer, or it
+            // could be unloaded while they are still speaking.
+            self.last_activity = Instant::now();
             return Ok(());
         }
 
@@ -362,6 +353,7 @@ impl WorkerState {
             return self.ensure_loaded();
         }
         if self.engine.is_some() && self.current_model.as_deref() == Some(model_id) {
+            self.last_activity = Instant::now();
             return Ok(());
         }
         if self.engine.is_some() {
@@ -371,6 +363,15 @@ impl WorkerState {
     }
 
     fn load(&mut self, model_id: &str) -> Result<()> {
+        self.model_loading.store(true, Ordering::Relaxed);
+        let result = catch_unwind(AssertUnwindSafe(|| self.load_engine(model_id)));
+        self.model_loading.store(false, Ordering::Relaxed);
+        self.last_activity = Instant::now();
+        // A panic is turned into an error, with cleanup, by `guard`.
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    fn load_engine(&mut self, model_id: &str) -> Result<()> {
         let load_start = Instant::now();
         debug!("Loading model: {}", model_id);
 
@@ -378,6 +379,8 @@ impl WorkerState {
             model_id: model_id.to_string(),
         });
 
+        // Another voicr process may have installed or deleted it.
+        self.model_manager.update_download_status();
         let model_info = match self.model_manager.get_model_info(model_id) {
             Some(info) => info,
             None => {
@@ -483,11 +486,7 @@ impl WorkerState {
         }
         self.engine = Some(loaded_engine);
         self.current_model = Some(model_id.to_string());
-        self.model_loaded.store(true, Ordering::Relaxed);
-        *self
-            .current_model_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(model_id.to_string());
+        *self.current_model_id.locked() = Some(model_id.to_string());
 
         self.notify(ModelStatus::Loaded {
             model_id: model_id.to_string(),
@@ -508,11 +507,7 @@ impl WorkerState {
         }
         self.engine = None;
         self.current_model = None;
-        self.model_loaded.store(false, Ordering::Relaxed);
-        *self
-            .current_model_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.current_model_id.locked() = None;
         self.notify(ModelStatus::Unloaded);
         Ok(())
     }
@@ -522,13 +517,7 @@ impl WorkerState {
             return;
         }
 
-        let timeout = self
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .model
-            .unload_timeout
-            .clone();
+        let timeout = self.config.locked().model.unload_timeout.clone();
 
         // "Immediately" is handled at the end of each transcription.
         let Some(limit_seconds) = timeout.to_seconds().filter(|seconds| *seconds > 0) else {
@@ -552,11 +541,7 @@ impl WorkerState {
             return Ok(String::new());
         }
 
-        let cfg = self
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let cfg = self.config.locked().clone();
 
         // The history archive keeps the original recording. Only clone when the
         // user actually wants history saved.
@@ -566,51 +551,35 @@ impl WorkerState {
             None
         };
 
-        let text = if cfg.cloud.enabled {
-            request_cloud_transcription(&cfg, audio)?
-        } else {
-            match &model {
-                Some(model_id) => self.ensure_loaded_for(model_id)?,
-                None => self.ensure_loaded()?,
-            }
-            let raw = self.transcribe_local(&cfg, audio)?;
-            if !cfg.transcription.custom_words.is_empty() && !self.is_whisper_model() {
-                apply_custom_words(
-                    &raw,
-                    &cfg.transcription.custom_words,
-                    cfg.transcription.word_correction_threshold,
-                )
-            } else {
-                raw
-            }
-        };
+        // Keep going on failure, so that what was said is saved either way. The
+        // nested guard also covers an engine panic.
+        let result = self.guard(|state| state.recognize(&cfg, audio, model.as_deref()));
 
-        // Vocabulary/snippet replacements run for both local and cloud output,
-        // before filler filtering so a replacement can introduce its own words.
-        let text = apply_replacements(
-            &text,
-            cfg.transcription
-                .replacements
-                .iter()
-                .map(|r| (r.from.as_str(), r.to.as_str())),
-        );
-        let text = filter_filler_words(&cfg, text);
-
-        info!(
-            "Transcription done ({}ms): {}",
-            st.elapsed().as_millis(),
-            if text.is_empty() { "(empty)" } else { &text }
-        );
+        match &result {
+            // Never log what was said: logs are kept, and get shared.
+            Ok(text) => info!(
+                "Transcription done ({}ms, {} characters)",
+                st.elapsed().as_millis(),
+                text.chars().count()
+            ),
+            Err(e) => warn!(
+                "Transcription failed after {}ms: {:#}",
+                st.elapsed().as_millis(),
+                e
+            ),
+        }
 
         self.last_activity = Instant::now();
 
         if let Some(samples) = audio_for_history {
+            let text = match &result {
+                Ok(text) => text.as_str(),
+                Err(_) => FAILED_TEXT,
+            };
             if !text.trim().is_empty() {
                 // History is best-effort: a storage problem must never lose the
                 // transcription that was just produced.
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    self.save_history(samples, text.clone())
-                }));
+                let _ = catch_unwind(AssertUnwindSafe(|| self.save_history(samples, text)));
             }
         }
 
@@ -620,7 +589,60 @@ impl WorkerState {
             }
         }
 
-        Ok(text)
+        result
+    }
+
+    /// Speech to final text: recognition, then the clean-up steps.
+    fn recognize(&mut self, cfg: &Config, audio: Vec<f32>, model: Option<&str>) -> Result<String> {
+        let mut text = if cfg.cloud.active() {
+            request_cloud_transcription(cfg, audio)?
+        } else {
+            match model {
+                Some(model_id) => self.ensure_loaded_for(model_id)?,
+                None => self.ensure_loaded()?,
+            }
+            let raw = self.transcribe_local(cfg, audio)?;
+            // Whisper gets the custom words as a prompt instead.
+            if cfg.transcription.custom_words.is_empty() || self.is_whisper_model() {
+                raw
+            } else {
+                apply_custom_words(
+                    &raw,
+                    &cfg.transcription.custom_words,
+                    cfg.transcription.word_correction_threshold,
+                )
+            }
+        };
+
+        if cfg.transcription.filter_filler_words {
+            text = filter_transcription_output(
+                &text,
+                &filler_language(cfg, &self.spoken_languages(cfg)),
+                &cfg.transcription.custom_filler_words,
+            );
+        }
+
+        // Last, so that snippets are inserted exactly as configured: the steps
+        // above rejoin words with single spaces and may drop short ones.
+        Ok(apply_replacements(
+            &text,
+            cfg.transcription
+                .replacements
+                .iter()
+                .map(|r| (r.from.as_str(), r.to.as_str())),
+        ))
+    }
+
+    /// Languages the active local model understands; empty when unknown.
+    fn spoken_languages(&self, cfg: &Config) -> Vec<String> {
+        if cfg.cloud.active() {
+            return Vec::new();
+        }
+        self.current_model
+            .as_deref()
+            .and_then(|id| self.model_manager.get_model_info(id))
+            .map(|info| info.supported_languages)
+            .unwrap_or_default()
     }
 
     fn transcribe_local(&mut self, cfg: &Config, audio: Vec<f32>) -> Result<String> {
@@ -739,62 +761,28 @@ impl WorkerState {
     }
 
     fn is_whisper_model(&self) -> bool {
-        #[cfg(feature = "whisper")]
-        {
-            let Some(id) = self.current_model.as_deref() else {
-                return false;
-            };
-            self.model_manager
-                .get_model_info(id)
-                .map(|info| matches!(info.engine_type, EngineType::Whisper))
-                .unwrap_or(false)
-        }
-        #[cfg(not(feature = "whisper"))]
-        {
-            false
-        }
+        self.current_model
+            .as_deref()
+            .and_then(|id| self.model_manager.get_model_info(id))
+            .is_some_and(|info| info.engine_type == EngineType::Whisper)
     }
 
     /// Persist the recording and its transcription. Failures are logged and
     /// never propagated — history is a convenience, not part of transcription.
-    fn save_history(&self, audio: Vec<f32>, text: String) {
-        let (enabled, limit, retention) = {
-            let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                cfg.history.enabled,
-                cfg.history.limit,
-                cfg.history.retention.clone(),
-            )
-        };
-        if !enabled {
-            return;
-        }
-
-        let recordings_dir = match crate::paths::recordings_dir() {
-            Ok(path) => path,
-            Err(e) => {
-                warn!("Cannot save history: {}", e);
-                return;
-            }
-        };
-        let db_path = match crate::paths::history_db_path() {
-            Ok(path) => path,
-            Err(e) => {
-                warn!("Cannot save history: {}", e);
-                return;
-            }
-        };
-
-        match HistoryManager::new(recordings_dir, db_path, limit, retention) {
-            Ok(history) => {
-                if let Err(e) = history.save_transcription(audio, text, None, None) {
-                    warn!("Failed to save transcription history: {}", e);
-                }
-            }
-            Err(e) => warn!("Failed to open transcription history: {}", e),
+    fn save_history(&self, audio: Vec<f32>, text: &str) {
+        let history = self.config.locked().history.clone();
+        let saved = HistoryManager::open(&self.data_dir, &history)
+            .and_then(|manager| manager.save_transcription(&audio, text));
+        if let Err(e) = saved {
+            warn!("Failed to save transcription history: {}", e);
         }
     }
 }
+
+/// Stored in the history in place of the text when a take could not be
+/// transcribed. The recording itself is kept, so it can be tried again with
+/// `voicr transcribe --file`.
+const FAILED_TEXT: &str = "(transcription failed, recording kept)";
 
 fn unload_engine(engine: &mut LoadedEngine) {
     match engine {
@@ -819,15 +807,25 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-fn filter_filler_words(cfg: &Config, text: String) -> String {
-    if cfg.transcription.filter_filler_words {
-        filter_transcription_output(
-            &text,
-            &cfg.transcription.app_language,
-            &cfg.transcription.custom_filler_words,
-        )
+/// Which language's filler words to remove. A word that is a filler in one
+/// language can be ordinary in another ("um" in German or Portuguese), so when
+/// the spoken language is not known this returns "auto", for which only sounds
+/// that are not words anywhere are removed.
+fn filler_language(cfg: &Config, model_languages: &[String]) -> String {
+    let known = |language: &str| !matches!(language.trim(), "" | "auto");
+    let settings = &cfg.transcription;
+
+    if settings.translate_to_english && cfg.cloud.active() {
+        "en".to_string()
+    } else if known(&settings.app_language) && settings.app_language != "en" {
+        settings.app_language.clone()
+    } else if let [only] = model_languages {
+        // The model decides what comes out, whatever language is configured.
+        only.clone()
+    } else if known(&settings.language) {
+        settings.language.clone()
     } else {
-        text
+        "auto".to_string()
     }
 }
 
@@ -846,6 +844,20 @@ fn moonshine_variant(model_id: &str) -> ModelVariant {
         "moonshine-base-es" => ModelVariant::BaseEs,
         _ => ModelVariant::Base,
     }
+}
+
+/// Sarvam expects "hi-IN" style codes and rejects anything else. `None` lets it
+/// detect the language itself.
+fn sarvam_language_code(language: &str) -> Option<String> {
+    let base = language.split(['-', '_']).next().unwrap_or("");
+    let code = match base.to_ascii_lowercase().as_str() {
+        "or" | "od" => "od",
+        code @ ("hi" | "bn" | "kn" | "ml" | "mr" | "pa" | "ta" | "te" | "en" | "gu" | "as"
+        | "ur" | "ne" | "kok" | "ks" | "sd" | "sa" | "sat" | "mni" | "brx" | "mai"
+        | "doi") => return Some(format!("{code}-IN")),
+        _ => return None,
+    };
+    Some(format!("{code}-IN"))
 }
 
 fn request_cloud_transcription(cfg: &Config, audio: Vec<f32>) -> Result<String> {
@@ -903,8 +915,8 @@ fn request_cloud_transcription(cfg: &Config, audio: Vec<f32>) -> Result<String> 
                 .text("model", model.to_string())
                 .text("mode", mode.to_string());
 
-            if cfg.transcription.language != "auto" && !cfg.transcription.language.is_empty() {
-                form = form.text("language_code", cfg.transcription.language.clone());
+            if let Some(code) = sarvam_language_code(&cfg.transcription.language) {
+                form = form.text("language_code", code);
             }
 
             client
@@ -1026,5 +1038,102 @@ mod tests {
         assert_eq!(moonshine_variant("moonshine-tiny-vi"), ModelVariant::TinyVi);
         assert_eq!(moonshine_variant("moonshine-base-es"), ModelVariant::BaseEs);
         assert_eq!(moonshine_variant("some-other-model"), ModelVariant::Base);
+    }
+
+    fn worker(data_dir: &std::path::Path, config: Config) -> WorkerState {
+        let mut config = config;
+        // A non-empty selection keeps ModelManager from saving the real config.
+        config.model.selected = "none".to_string();
+        let config = Arc::new(Mutex::new(config));
+        WorkerState {
+            engine: None,
+            current_model: None,
+            current_model_id: Arc::default(),
+            model_loading: Arc::default(),
+            model_manager: Arc::new(
+                ModelManager::new(data_dir.join("models"), config.clone(), None).unwrap(),
+            ),
+            config,
+            data_dir: data_dir.to_path_buf(),
+            status_cb: None,
+            last_activity: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn preload_survives_idle_tick() {
+        let dir = crate::test_util::TempDir::new("idle");
+        let mut config = Config::default();
+        config.model.unload_timeout = ModelUnloadTimeout::Min2;
+        let mut state = worker(&dir, config);
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(130))
+            .expect("machine has been up for two minutes");
+        state.engine = Some(LoadedEngine::IndicConformer(IndicConformerEngine::new()));
+        state.current_model = Some("m".to_string());
+
+        // The key press preloads an already loaded model after a long pause.
+        state.last_activity = long_ago;
+        state.ensure_loaded_for("m").unwrap();
+        state.maybe_unload_idle();
+        assert!(state.engine.is_some());
+
+        state.last_activity = long_ago;
+        state.maybe_unload_idle();
+        assert!(state.engine.is_none());
+    }
+
+    #[test]
+    fn failed_take_is_kept_in_history() {
+        let dir = crate::test_util::TempDir::new("failed-take");
+        let mut config = Config::default();
+        config.cloud.enabled = true; // no API key, so the request fails
+        let history = config.history.clone();
+        let mut state = worker(&dir, config);
+
+        assert!(state.transcribe_job(vec![0.1; 1600], None).is_err());
+
+        let manager = HistoryManager::open(&dir, &history).unwrap();
+        let entries = manager.search("", 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].transcription_text, FAILED_TEXT);
+        assert!(dir.join("recordings").join(&entries[0].file_name).exists());
+    }
+
+    #[test]
+    fn a_failed_load_is_no_longer_loading() {
+        let dir = crate::test_util::TempDir::new("load");
+        let mut state = worker(&dir, Config::default());
+        assert!(state.ensure_loaded_for("no-such-model").is_err());
+        assert!(!state.model_loading.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn filler_respects_language() {
+        let filter = |language: &str, app: &str, model: &[&str], text: &str| {
+            let mut cfg = Config::default();
+            cfg.transcription.language = language.to_string();
+            cfg.transcription.app_language = app.to_string();
+            let model: Vec<String> = model.iter().map(|l| l.to_string()).collect();
+            filter_transcription_output(text, &filler_language(&cfg, &model), &None)
+        };
+        let german = "Wir treffen uns um acht";
+        assert_eq!(filter("de", "auto", &["en", "de"], german), german);
+        assert_eq!(filter("auto", "auto", &["en", "de"], german), german);
+        // "en" was the old default, not a choice.
+        assert_eq!(filter("de", "en", &[], german), german);
+        assert_eq!(filter("en", "auto", &[], "so um yes"), "so yes");
+        assert_eq!(filter("auto", "auto", &["en"], "so um yes"), "so yes");
+        assert_eq!(filter("auto", "de", &["en"], "so äh ja"), "so ja");
+    }
+
+    #[test]
+    fn sarvam_gets_the_codes_it_accepts() {
+        let code = |language| sarvam_language_code(language);
+        assert_eq!(code("hi").as_deref(), Some("hi-IN"));
+        assert_eq!(code("hi-IN").as_deref(), Some("hi-IN"));
+        assert_eq!(code("or").as_deref(), Some("od-IN"));
+        assert_eq!(code("auto"), None);
+        assert_eq!(code("de"), None);
     }
 }

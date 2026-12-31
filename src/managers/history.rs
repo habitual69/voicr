@@ -1,13 +1,14 @@
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
-use log::{debug, error, info};
-use rusqlite::{params, Connection, OptionalExtension};
+use log::{debug, error};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use rusqlite_migration::{Migrations, M};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::audio_toolkit::save_wav_file;
+use crate::config::HistoryConfig;
 
 static MIGRATIONS: &[M] = &[
     M::up(
@@ -36,6 +37,21 @@ pub struct HistoryEntry {
     pub post_process_prompt: Option<String>,
 }
 
+impl HistoryEntry {
+    fn from_row(row: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            file_name: row.get("file_name")?,
+            timestamp: row.get("timestamp")?,
+            saved: row.get("saved")?,
+            title: row.get("title")?,
+            transcription_text: row.get("transcription_text")?,
+            post_processed_text: row.get("post_processed_text")?,
+            post_process_prompt: row.get("post_process_prompt")?,
+        })
+    }
+}
+
 pub struct HistoryManager {
     recordings_dir: PathBuf,
     db_path: PathBuf,
@@ -44,12 +60,9 @@ pub struct HistoryManager {
 }
 
 impl HistoryManager {
-    pub fn new(
-        recordings_dir: PathBuf,
-        db_path: PathBuf,
-        history_limit: usize,
-        retention: crate::config::RecordingRetention,
-    ) -> Result<Self> {
+    /// Open the history stored in `data_dir`, creating it if needed.
+    pub fn open(data_dir: &Path, settings: &HistoryConfig) -> Result<Self> {
+        let recordings_dir = data_dir.join("recordings");
         if !recordings_dir.exists() {
             fs::create_dir_all(&recordings_dir)?;
             debug!("Created recordings directory: {:?}", recordings_dir);
@@ -57,9 +70,9 @@ impl HistoryManager {
 
         let manager = Self {
             recordings_dir,
-            db_path,
-            history_limit,
-            retention,
+            db_path: data_dir.join("history.db"),
+            history_limit: settings.limit,
+            retention: settings.retention.clone(),
         };
 
         manager.init_database()?;
@@ -67,7 +80,7 @@ impl HistoryManager {
     }
 
     fn init_database(&self) -> Result<()> {
-        info!("Initializing database at {:?}", self.db_path);
+        debug!("Opening history database at {:?}", self.db_path);
         let mut conn = Connection::open(&self.db_path)?;
         let migrations = Migrations::new(MIGRATIONS.to_vec());
 
@@ -84,10 +97,8 @@ impl HistoryManager {
 
     pub fn save_transcription(
         &self,
-        audio_samples: Vec<f32>,
-        transcription_text: String,
-        post_processed_text: Option<String>,
-        post_process_prompt: Option<String>,
+        audio_samples: &[f32],
+        transcription_text: &str,
     ) -> Result<()> {
         let now = Utc::now();
         let timestamp = now.timestamp();
@@ -98,12 +109,12 @@ impl HistoryManager {
         let title = self.format_timestamp_title(timestamp);
 
         let file_path = self.recordings_dir.join(&file_name);
-        save_wav_file(file_path, &audio_samples)?;
+        save_wav_file(file_path, audio_samples)?;
 
         let conn = self.get_connection()?;
         conn.execute(
-            "INSERT INTO transcription_history (file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![file_name, timestamp, false, title, transcription_text, post_processed_text, post_process_prompt],
+            "INSERT INTO transcription_history (file_name, timestamp, saved, title, transcription_text) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![file_name, timestamp, false, title, transcription_text],
         )?;
 
         debug!("Saved transcription to history");
@@ -132,7 +143,7 @@ impl HistoryManager {
 
         let conn = self.get_connection()?;
         let mut stmt = conn.prepare(
-            "SELECT id, file_name FROM transcription_history WHERE saved = 0 ORDER BY timestamp DESC"
+            "SELECT id, file_name FROM transcription_history WHERE saved = 0 ORDER BY timestamp DESC, id DESC"
         )?;
 
         let entries: Vec<(i64, String)> = stmt
@@ -187,29 +198,34 @@ impl HistoryManager {
         Ok(())
     }
 
+    /// All entries, newest first.
     pub fn get_history_entries(&self) -> Result<Vec<HistoryEntry>> {
+        self.search("", usize::MAX)
+    }
+
+    /// The newest `limit` entries whose text or date contains `query`, ignoring
+    /// case in every script. Rows are read one at a time, so a long history is
+    /// never held in memory as a whole.
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<HistoryEntry>> {
+        let query = query.to_lowercase();
         let conn = self.get_connection()?;
         let mut stmt = conn.prepare(
             "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt \
-             FROM transcription_history ORDER BY timestamp DESC"
+             FROM transcription_history ORDER BY timestamp DESC, id DESC"
         )?;
 
-        let rows = stmt.query_map([], |row| {
-            Ok(HistoryEntry {
-                id: row.get("id")?,
-                file_name: row.get("file_name")?,
-                timestamp: row.get("timestamp")?,
-                saved: row.get("saved")?,
-                title: row.get("title")?,
-                transcription_text: row.get("transcription_text")?,
-                post_processed_text: row.get("post_processed_text")?,
-                post_process_prompt: row.get("post_process_prompt")?,
-            })
-        })?;
-
         let mut entries = Vec::new();
-        for row in rows {
-            entries.push(row?);
+        for entry in stmt.query_map([], HistoryEntry::from_row)? {
+            if entries.len() >= limit {
+                break;
+            }
+            let entry = entry?;
+            if query.is_empty()
+                || entry.transcription_text.to_lowercase().contains(&query)
+                || entry.title.to_lowercase().contains(&query)
+            {
+                entries.push(entry);
+            }
         }
         Ok(entries)
     }
@@ -221,20 +237,7 @@ impl HistoryManager {
              FROM transcription_history WHERE id = ?1",
         )?;
 
-        let entry = stmt
-            .query_row([id], |row| {
-                Ok(HistoryEntry {
-                    id: row.get("id")?,
-                    file_name: row.get("file_name")?,
-                    timestamp: row.get("timestamp")?,
-                    saved: row.get("saved")?,
-                    title: row.get("title")?,
-                    transcription_text: row.get("transcription_text")?,
-                    post_processed_text: row.get("post_processed_text")?,
-                    post_process_prompt: row.get("post_process_prompt")?,
-                })
-            })
-            .optional()?;
+        let entry = stmt.query_row([id], HistoryEntry::from_row).optional()?;
 
         Ok(entry)
     }
@@ -271,11 +274,6 @@ impl HistoryManager {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub fn get_audio_file_path(&self, file_name: &str) -> PathBuf {
-        self.recordings_dir.join(file_name)
-    }
-
     fn format_timestamp_title(&self, timestamp: i64) -> String {
         if let Some(utc_datetime) = DateTime::from_timestamp(timestamp, 0) {
             let local_datetime = utc_datetime.with_timezone(&Local);
@@ -283,5 +281,51 @@ impl HistoryManager {
         } else {
             format!("Recording {}", timestamp)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::TempDir;
+
+    #[test]
+    fn search_filters_and_limits_newest_first() {
+        let dir = TempDir::new("history");
+        let settings = HistoryConfig::default();
+        let history = HistoryManager::open(&dir, &settings).unwrap();
+        for text in ["Привет мир", "hello one", "HELLO two"] {
+            history.save_transcription(&[0.0; 16], text).unwrap();
+            // File names have millisecond resolution.
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+
+        let texts = |query: &str, limit| -> Vec<String> {
+            let found = history.search(query, limit).unwrap();
+            found.into_iter().map(|e| e.transcription_text).collect()
+        };
+        assert_eq!(texts("hello", 10), ["HELLO two", "hello one"]);
+        assert_eq!(texts("hello", 1), ["HELLO two"]);
+        assert_eq!(texts("ПРИВЕТ", 10), ["Привет мир"]);
+        assert_eq!(texts("", 10).len(), 3);
+    }
+
+    #[test]
+    fn limit_removes_the_oldest_recordings() {
+        let dir = TempDir::new("history-limit");
+        let settings = HistoryConfig {
+            limit: 2,
+            retention: crate::config::RecordingRetention::PreserveLimit,
+            ..Default::default()
+        };
+        let history = HistoryManager::open(&dir, &settings).unwrap();
+        for text in ["a", "b", "c"] {
+            history.save_transcription(&[0.0; 16], text).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        let entries = history.get_history_entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].transcription_text, "c");
+        assert_eq!(fs::read_dir(dir.join("recordings")).unwrap().count(), 2);
     }
 }

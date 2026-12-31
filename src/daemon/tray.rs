@@ -9,14 +9,13 @@
 //! and quit the daemon. All actions call the daemon helpers directly; no
 //! socket round-trip is involved.
 
-use std::ffi::{c_void, OsStr};
+use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use log::{debug, info, warn};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS,
@@ -27,28 +26,19 @@ use windows_sys::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    TrackPopupMenu, TranslateMessage, HICON, ICONINFO, IDC_ARROW, MF_CHECKED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetMessageW, LoadCursorW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer,
+    TranslateMessage, HICON, ICONINFO, IDC_ARROW, MSG, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 use super::badge::{render_badge, Kind};
-use super::{
-    do_start_recording, do_stop_transcribe_paste, AudioRecorder, Clients, Config, DaemonState,
-    ModelManager, TranscriptionManager,
-};
-use crate::managers::language_id::LanguageIdEngine;
+use super::menu::{wide, Choice, QuickMenu};
+use super::{Daemon, DaemonState};
 
 const ICON_ID: u32 = 1;
 const TIMER_ID: usize = 1;
 const TRAY_CALLBACK: u32 = WM_APP + 1;
-const MENU_TOGGLE: usize = 1;
-const MENU_SETTINGS: usize = 2;
-const MENU_QUIT: usize = 9;
-const MENU_MODEL_BASE: usize = 100;
 
 static CONTEXT: AtomicPtr<TrayRuntime> = AtomicPtr::new(std::ptr::null_mut());
 static MENU_IS_OPEN: AtomicBool = AtomicBool::new(false);
@@ -56,27 +46,11 @@ static MENU_IS_OPEN: AtomicBool = AtomicBool::new(false);
 /// the icon disappears after an Explorer restart.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
-/// Handles the tray needs from the daemon. Kept free of Win32 handles so it can
-/// be moved to the tray thread.
-#[derive(Clone)]
-pub struct TrayHandles {
-    pub clients: Clients,
-    pub state: Arc<Mutex<DaemonState>>,
-    pub recorder: Arc<Mutex<Option<AudioRecorder>>>,
-    pub config: Arc<Mutex<Config>>,
-    pub tm: Arc<TranscriptionManager>,
-    pub mm: Arc<ModelManager>,
-    pub lid: Arc<Mutex<LanguageIdEngine>>,
-    pub take_model: Arc<Mutex<Option<String>>>,
-    pub shutdown_flag: Arc<AtomicBool>,
-    pub shutdown_notify: Arc<tokio::sync::Notify>,
-}
-
-pub fn spawn(handles: TrayHandles) {
+pub fn spawn(daemon: Arc<Daemon>) {
     let _ = std::thread::Builder::new()
         .name("voicr-tray".into())
         .spawn(move || {
-            if let Err(e) = unsafe { run(handles) } {
+            if let Err(e) = unsafe { run(daemon) } {
                 warn!("Tray icon failed: {}", e);
             }
         });
@@ -116,16 +90,15 @@ impl Icons {
 }
 
 struct TrayRuntime {
-    handles: TrayHandles,
-    hwnd: HWND,
+    daemon: Arc<Daemon>,
+    menu: QuickMenu,
     nid: NOTIFYICONDATAW,
     icons: Icons,
-    menu_models: Vec<String>,
     last_state: Option<String>,
     tick: u32,
 }
 
-unsafe fn run(handles: TrayHandles) -> Result<(), String> {
+unsafe fn run(daemon: Arc<Daemon>) -> Result<(), String> {
     let hinstance = GetModuleHandleW(std::ptr::null());
 
     let class_name = wide("VoicrTrayWindow");
@@ -178,11 +151,10 @@ unsafe fn run(handles: TrayHandles) -> Result<(), String> {
     }
 
     let runtime = Box::new(TrayRuntime {
-        handles,
-        hwnd,
+        menu: QuickMenu::new(daemon.clone(), hwnd),
+        daemon,
         nid,
         icons,
-        menu_models: Vec::new(),
         last_state: None,
         tick: 0,
     });
@@ -243,7 +215,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_LBUTTONDBLCLK => {
                 if let Some(ctx) = CONTEXT.load(Ordering::Relaxed).as_ref() {
-                    ctx.open_ui();
+                    ctx.menu.open_settings();
                 }
             }
             _ => {}
@@ -269,14 +241,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 impl TrayRuntime {
     unsafe fn tick(&mut self) {
-        let state = self
-            .handles
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let model = self.handles.tm.get_current_model().unwrap_or_default();
-        let loaded = self.handles.tm.is_model_loaded();
+        self.menu.track_focus();
+        let state = self.daemon.state();
+        let model = self
+            .daemon
+            .transcriber
+            .get_current_model()
+            .unwrap_or_default();
+        let loading = self.daemon.transcriber.is_model_loading();
 
         let (label, frame) = match state {
             DaemonState::Recording => {
@@ -293,7 +265,7 @@ impl TrayRuntime {
                     self.tick as usize % self.icons.transcribing.len(),
                 )
             }
-            DaemonState::Idle if !loaded => ("Loading model", 0),
+            DaemonState::Idle if loading => ("Loading model", 0),
             DaemonState::Idle => {
                 self.tick = self.tick.wrapping_add(1);
                 ("Idle", self.tick as usize / 2 % self.icons.idle.len())
@@ -303,7 +275,7 @@ impl TrayRuntime {
         let icon = match state {
             DaemonState::Recording => self.icons.recording[frame],
             DaemonState::Transcribing => self.icons.transcribing[frame],
-            DaemonState::Idle if !loaded => self.icons.loading,
+            DaemonState::Idle if loading => self.icons.loading,
             DaemonState::Idle => self.icons.idle[frame],
         };
 
@@ -313,7 +285,7 @@ impl TrayRuntime {
             format!("voicr — {} · {}", label, model)
         };
 
-        let state_key = format!("{}|{}|{}", state.as_str(), frame, model);
+        let state_key = format!("{}|{}|{}", label, frame, model);
         if self.last_state.as_deref() == Some(state_key.as_str()) {
             return;
         }
@@ -327,206 +299,15 @@ impl TrayRuntime {
         }
     }
 
-    unsafe fn is_recording(&self) -> bool {
-        *self.handles.state.lock().unwrap_or_else(|e| e.into_inner()) == DaemonState::Recording
-    }
-
-    unsafe fn downloaded_models(&self) -> Vec<(String, String, bool)> {
-        let selected = self
-            .handles
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .model
-            .selected
-            .clone();
-        self.handles
-            .mm
-            .get_available_models()
-            .into_iter()
-            .filter(|m| m.is_downloaded)
-            .map(|m| (m.id.clone(), m.name.clone(), m.id == selected))
-            .collect()
-    }
-
     unsafe fn show_menu(&mut self) {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-
-        let toggle = if self.is_recording() {
-            "Stop and transcribe"
-        } else {
-            "Start recording"
-        };
-        append(menu, MF_STRING, MENU_TOGGLE, toggle);
-        append(menu, MF_SEPARATOR, 0, "");
-
-        let models = self.downloaded_models();
-        self.menu_models = models.iter().map(|(id, _, _)| id.clone()).collect();
-        let submenu = CreatePopupMenu();
-        for (index, (_, name, selected)) in models.iter().enumerate() {
-            let mut flags = MF_STRING;
-            if *selected {
-                flags |= MF_CHECKED;
-            }
-            append(submenu, flags, MENU_MODEL_BASE + index, name);
-        }
-        append_submenu(menu, submenu, "Model");
-
-        append(menu, MF_SEPARATOR, 0, "");
-        append(menu, MF_STRING, MENU_SETTINGS, "Open settings");
-        append(menu, MF_STRING, MENU_QUIT, "Quit voicr");
-
-        let mut point: POINT = zeroed();
-        GetCursorPos(&mut point);
-        SetForegroundWindow(self.hwnd);
         MENU_IS_OPEN.store(true, Ordering::Relaxed);
-        let command = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            point.x,
-            point.y,
-            0,
-            self.hwnd,
-            std::ptr::null(),
-        );
+        let choice = self.menu.show(false);
         MENU_IS_OPEN.store(false, Ordering::Relaxed);
-        DestroyMenu(menu);
-        PostMessageW(self.hwnd, WM_NULL, 0, 0);
-
-        let command = command as usize;
-        match command {
-            MENU_TOGGLE => self.toggle(),
-            MENU_SETTINGS => self.open_ui(),
-            MENU_QUIT => self.quit(),
-            id if id >= MENU_MODEL_BASE => self.select_model(id),
-            _ => {}
+        if choice == Some(Choice::Quit) {
+            Shell_NotifyIconW(NIM_DELETE, &self.nid);
+            PostQuitMessage(0);
         }
     }
-
-    unsafe fn toggle(&mut self) {
-        let state = self
-            .handles
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        match state {
-            DaemonState::Idle => {
-                do_start_recording(
-                    &self.handles.clients,
-                    &self.handles.state,
-                    &self.handles.recorder,
-                    &self.handles.config,
-                    &self.handles.tm,
-                    &self.handles.mm,
-                    &self.handles.lid,
-                    &self.handles.take_model,
-                    None,
-                );
-            }
-            DaemonState::Recording => {
-                do_stop_transcribe_paste(
-                    &self.handles.clients,
-                    &self.handles.state,
-                    &self.handles.recorder,
-                    &self.handles.tm,
-                    &self.handles.config,
-                    &self.handles.take_model,
-                );
-            }
-            DaemonState::Transcribing => {}
-        }
-    }
-
-    unsafe fn select_model(&mut self, command: usize) {
-        let index = command - MENU_MODEL_BASE;
-        let Some(model_id) = self.menu_models.get(index).cloned() else {
-            return;
-        };
-        {
-            let mut config = self
-                .handles
-                .config
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            config.model.selected = model_id.clone();
-            if let Err(e) = crate::config::save_config(&config) {
-                warn!("Tray: could not save model selection: {}", e);
-            }
-        }
-        let tm = self.handles.tm.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = tm.ensure_model_loaded() {
-                warn!("Tray: model switch failed: {}", e);
-            }
-        });
-    }
-
-    unsafe fn open_ui(&self) {
-        let (enabled, port) = {
-            let config = self
-                .handles
-                .config
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            (config.web.enabled, config.web.port)
-        };
-        if !enabled {
-            return;
-        }
-        let token = crate::paths::data_dir()
-            .ok()
-            .and_then(|dir| std::fs::read_to_string(dir.join("ui_token")).ok())
-            .map(|token| token.trim().to_string());
-        let Some(token) = token else {
-            return;
-        };
-        let url = format!("http://127.0.0.1:{}/?token={}", port, token);
-        let operation = wide("open");
-        let file = wide(&url);
-        windows_sys::Win32::UI::Shell::ShellExecuteW(
-            std::ptr::null_mut(),
-            operation.as_ptr(),
-            file.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        );
-    }
-
-    unsafe fn quit(&mut self) {
-        Shell_NotifyIconW(NIM_DELETE, &self.nid);
-        self.handles.shutdown_flag.store(true, Ordering::Relaxed);
-        self.handles.shutdown_notify.notify_one();
-        super::arm_forced_exit();
-        PostQuitMessage(0);
-    }
-}
-
-fn wide(value: &str) -> Vec<u16> {
-    OsStr::new(value).encode_wide().chain(Some(0)).collect()
-}
-
-unsafe fn append(
-    menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
-    flags: u32,
-    id: usize,
-    text: &str,
-) {
-    let text = wide(text);
-    AppendMenuW(menu, flags, id, text.as_ptr());
-}
-
-unsafe fn append_submenu(
-    menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
-    submenu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
-    text: &str,
-) {
-    let text = wide(text);
-    AppendMenuW(menu, MF_POPUP, submenu as usize, text.as_ptr());
 }
 
 fn set_tip(nid: &mut NOTIFYICONDATAW, text: &str) {

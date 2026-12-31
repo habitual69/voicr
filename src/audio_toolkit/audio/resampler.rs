@@ -65,6 +65,8 @@ impl FrameResampler {
                 if let Ok(out) = resampler.process(&[&self.in_buf[..]], None) {
                     self.emit_frames(&out[0], &mut emit);
                 }
+                // Otherwise the next take would start with this padded chunk.
+                self.in_buf.clear();
             }
         }
 
