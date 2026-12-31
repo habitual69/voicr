@@ -133,14 +133,20 @@ jobs:
         working-directory: artifacts
         run: sha256sum voicr-* | tee SHA256SUMS
 
+      # Only the newest section, not the whole history.
+      - name: Release notes
+        run: awk '/^## /{n++} n==1' CHANGELOG.md > notes.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ env.TAG }}
           name: "voicr ${{ env.TAG }}"
-          body_path: CHANGELOG.md
+          body_path: notes.md
           files: |
             artifacts/voicr-*
             artifacts/SHA256SUMS
+            scripts/install.sh
+            scripts/install.ps1
           draft: false
           prerelease: false
