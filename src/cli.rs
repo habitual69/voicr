@@ -24,7 +24,7 @@ pub struct Cli {
 pub enum Commands {
     /// Run as a background daemon, listening on a Unix socket
     Daemon {
-        /// Socket path (default: /tmp/voicr.sock)
+        /// Socket path (default: $XDG_RUNTIME_DIR/voicr/voicr.sock, or a per-user temp dir)
         #[arg(short, long)]
         socket: Option<String>,
 
@@ -43,8 +43,8 @@ pub enum Commands {
         #[arg(short, long)]
         output: Option<String>,
 
-        /// Maximum recording duration in seconds (0 = unlimited, Ctrl+C to stop)
-        #[arg(short = 'd', long, default_value_t = 0)]
+        /// Maximum recording duration in seconds (0 = use audio.max_duration_secs, or a 5-minute safety cap)
+        #[arg(long, default_value_t = 0)]
         duration: u64,
 
         /// Disable VAD (record raw audio without silence filtering)
@@ -56,12 +56,19 @@ pub enum Commands {
         auto_stop: bool,
     },
 
+    /// Detect the spoken language in a WAV file
+    Lid {
+        /// WAV file to analyze
+        #[arg(short, long)]
+        file: String,
+    },
+
     /// Send a command to a running daemon
     Send {
-        /// Command to send: start, stop, toggle, cancel, status, shutdown
+        /// Command to send: start, stop, toggle, cancel, status, reload, shutdown
         command: String,
 
-        /// Socket path (default: /tmp/voicr.sock)
+        /// Socket path (default: $XDG_RUNTIME_DIR/voicr/voicr.sock, or a per-user temp dir)
         #[arg(short, long)]
         socket: Option<String>,
 
@@ -95,6 +102,9 @@ pub enum Commands {
         #[arg(long)]
         no_paste: bool,
     },
+
+    /// Print the address of the settings page, including its access token
+    Ui,
 
     /// Run interactive setup wizard
     Setup,

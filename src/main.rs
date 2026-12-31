@@ -1,12 +1,18 @@
 mod audio_toolkit;
 pub mod autostart;
 mod cli;
+mod client;
 mod config;
 mod daemon;
 mod hotkey;
 mod managers;
+mod microphone;
+mod output;
 mod paths;
 mod setup;
+mod sync;
+#[cfg(test)]
+mod test_util;
 mod web;
 
 use anyhow::Result;
@@ -16,7 +22,9 @@ use config::Config;
 use log::{error, info};
 use managers::model::ModelManager;
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use sync::LockExt;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -31,17 +39,26 @@ async fn main() -> Result<()> {
     // Ensure directories exist
     paths::ensure_dirs()?;
 
+    // Needed to repair a config file that does not load.
+    if let Some(Commands::Config(ConfigCommands::Path)) = cli.command {
+        println!("{}", paths::config_file()?.display());
+        return Ok(());
+    }
+
     // Load config
     let mut config = config::load_config()?;
-    if cli.cloud {
-        config.cloud.enabled = true;
-    }
+    config.cloud.session_override = cli.cloud;
     let config = Arc::new(Mutex::new(config));
 
     match cli.command {
         None => cmd_default(config).await,
         Some(Commands::Daemon { socket, foreground }) => {
-            cmd_daemon(config, socket, foreground).await
+            let socket = socket.map(PathBuf::from).unwrap_or_else(paths::socket_path);
+            if foreground {
+                cmd_daemon(config, socket).await
+            } else {
+                daemonize(config, socket).await
+            }
         }
         Some(Commands::Transcribe {
             file,
@@ -50,17 +67,19 @@ async fn main() -> Result<()> {
             no_vad,
             auto_stop,
         }) => cmd_transcribe(config, file, output, duration, no_vad, auto_stop).await,
+        Some(Commands::Lid { file }) => cmd_lid(config, file),
         Some(Commands::Send {
             command,
             socket,
             wait,
         }) => cmd_send(&command, socket, wait).await,
         Some(Commands::Model(model_cmd)) => cmd_model(config, model_cmd).await,
-        Some(Commands::Config(config_cmd)) => cmd_config(config, config_cmd),
-        Some(Commands::History(history_cmd)) => cmd_history(config, history_cmd).await,
+        Some(Commands::Config(config_cmd)) => cmd_config(config, config_cmd).await,
+        Some(Commands::History(history_cmd)) => cmd_history(config, history_cmd),
         Some(Commands::Devices) => cmd_devices(),
         Some(Commands::Hotkey { combo, no_paste }) => cmd_hotkey(config, combo, no_paste).await,
-        Some(Commands::Setup) => cmd_setup(config).await,
+        Some(Commands::Ui) => cmd_ui(config),
+        Some(Commands::Setup) => setup::run_interactive_setup(config).await,
         Some(Commands::Autostart(autostart_cmd)) => cmd_autostart(autostart_cmd),
     }
 }
@@ -92,24 +111,29 @@ fn cmd_autostart(cmd: AutostartCommands) -> Result<()> {
     Ok(())
 }
 
-// ── Setup ─────────────────────────────────────────────────────────────────────
-
-async fn cmd_setup(config: Arc<Mutex<Config>>) -> Result<()> {
-    setup::run_interactive_setup(config).await
+/// Print the settings page URL. It contains the access token, so it goes to the
+/// terminal of whoever asks, and is never logged.
+fn cmd_ui(config: Arc<Mutex<Config>>) -> Result<()> {
+    let settings = config.locked().web.clone();
+    match web::ui_url(&settings) {
+        Some(url) => println!("{}", url),
+        None if !settings.enabled => {
+            anyhow::bail!(
+                "The Web UI is disabled. Enable it with: voicr config set web.enabled true"
+            )
+        }
+        None => anyhow::bail!("Could not read or create the Web UI access token"),
+    }
+    Ok(())
 }
 
 // ── Default (no-arg) mode ─────────────────────────────────────────────────────
 
 async fn cmd_default(config: Arc<Mutex<Config>>) -> Result<()> {
-    let model_manager = Arc::new(build_model_manager(config.clone(), false)?);
+    let model_manager = Arc::new(build_model_manager(config.clone(), None)?);
 
     // Auto-setup: download model, install deps
-    {
-        let mut cfg = config.lock().unwrap().clone();
-        setup::ensure_ready(&mut cfg, &model_manager).await?;
-        // Persist any changes made by setup (e.g. model.selected)
-        *config.lock().unwrap() = cfg;
-    }
+    setup::ensure_ready(&config, &model_manager).await?;
 
     // VAD not needed in push-to-talk mode — hotkey controls recording boundaries
     tokio::task::spawn_blocking(move || hotkey::run_hotkey(config, model_manager, None, false))
@@ -118,32 +142,18 @@ async fn cmd_default(config: Arc<Mutex<Config>>) -> Result<()> {
 
 // ── Daemon ────────────────────────────────────────────────────────────────────
 
-async fn cmd_daemon(
-    config: Arc<Mutex<Config>>,
-    socket: Option<String>,
-    foreground: bool,
-) -> Result<()> {
-    // If not foreground, re-spawn detached with --foreground
-    if !foreground {
-        #[cfg(unix)]
-        return daemonize(socket).await;
+async fn cmd_daemon(config: Arc<Mutex<Config>>, socket: PathBuf) -> Result<()> {
+    // Before anything else: if another daemon is running, stop here without
+    // touching its PID file, the microphone or the hotkeys.
+    let endpoint = daemon::ipc::claim(&socket).await?;
+    info!("Daemon listening on {}", socket.display());
 
-        #[cfg(windows)]
-        return daemonize_windows(socket).await;
-
-        #[cfg(not(any(unix, windows)))]
-        anyhow::bail!(
-            "Daemon background mode is not supported on this platform. Use --foreground."
-        );
-    }
-
-    // Write PID file
     let pid_path = paths::pid_path();
-    std::fs::write(&pid_path, std::process::id().to_string())?;
-
-    let socket_path = socket
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(paths::socket_path);
+    let pid = std::process::id().to_string();
+    if let Err(e) = std::fs::write(&pid_path, &pid) {
+        // Only used to show the PID.
+        log::warn!("Could not write {}: {}", pid_path.display(), e);
+    }
 
     // Shared map of in-flight model downloads, updated by the progress callback
     // below and read by the web UI to render progress bars.
@@ -152,20 +162,21 @@ async fn cmd_daemon(
     let progress_cb: Arc<dyn Fn(managers::model::DownloadProgress) + Send + Sync> = {
         let download_progress = download_progress.clone();
         Arc::new(move |p| {
-            download_progress
-                .lock()
-                .unwrap()
-                .insert(p.model_id.clone(), p);
+            download_progress.locked().insert(p.model_id.clone(), p);
         })
     };
 
-    let model_manager = build_model_manager_with_cb(config.clone(), true, Some(progress_cb))?;
-    let model_manager = Arc::new(model_manager);
+    let result = match build_model_manager(config.clone(), Some(progress_cb)) {
+        Ok(models) => {
+            daemon::run_daemon(endpoint, config, Arc::new(models), download_progress).await
+        }
+        Err(e) => Err(e),
+    };
 
-    let result = daemon::run_daemon(socket_path, config, model_manager, download_progress).await;
-
-    // Clean up PID file on exit
-    let _ = std::fs::remove_file(&pid_path);
+    // Clean up our PID file on exit. A restarted daemon may already own it.
+    if std::fs::read_to_string(&pid_path).is_ok_and(|contents| contents == pid) {
+        let _ = std::fs::remove_file(&pid_path);
+    }
 
     // The web UI thread parks inside tiny_http's accept loop, and the tokio
     // runtime shutdown never finishes while it's alive — so after signals like
@@ -187,159 +198,106 @@ async fn cmd_daemon(
     std::process::exit(exit_code);
 }
 
-/// Daemonize by re-spawning the current process with --foreground,
-/// detached from the terminal with stdout/stderr redirected to a log file.
-#[cfg(unix)]
-async fn daemonize(socket: Option<String>) -> Result<()> {
-    use std::os::unix::process::CommandExt;
+/// Stop child processes from inheriting our stdin, stdout and stderr. They get
+/// their own, but would also keep ours open, and a script that captures the
+/// output of `voicr daemon` would then wait until the daemon ends.
+#[cfg(windows)]
+fn keep_std_handles_private() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
 
-    // Check if daemon is already running
-    let pid_path = paths::pid_path();
-    if pid_path.exists() {
-        if let Ok(pid_str) = std::fs::read_to_string(&pid_path) {
-            if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                // Check if process is still alive
-                if unsafe { libc::kill(pid, 0) } == 0 {
-                    anyhow::bail!(
-                        "voicr daemon is already running (PID {}). Stop it with: voicr send shutdown",
-                        pid
-                    );
-                }
-            }
-        }
-        // Stale PID file, remove it
-        let _ = std::fs::remove_file(&pid_path);
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: only changes a flag; an invalid handle is an ignored error.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
     }
-
-    let exe = std::env::current_exe()?;
-    let log_path = paths::daemon_log_path()?;
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)?;
-    let log_file_err = log_file.try_clone()?;
-
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("daemon").arg("--foreground");
-
-    if let Some(ref s) = socket {
-        cmd.arg("--socket").arg(s);
-    }
-
-    // Forward --debug if it was set
-    if std::env::args().any(|a| a == "--debug" || a == "-d") {
-        cmd.arg("--debug");
-    }
-
-    // Forward --cloud if it was set
-    if std::env::args().any(|a| a == "--cloud") {
-        cmd.arg("--cloud");
-    }
-
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::from(log_file));
-    cmd.stderr(std::process::Stdio::from(log_file_err));
-
-    // Detach from terminal: create new session via setsid
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-
-    let child = cmd.spawn()?;
-
-    let socket_display = socket
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(paths::socket_path);
-
-    eprintln!("voicr daemon started (PID: {})", child.id());
-    eprintln!("Socket: {}", socket_display.display());
-    eprintln!("Log:    {}", log_path.display());
-    eprintln!("Stop with: voicr send shutdown");
-
-    Ok(())
 }
 
-/// Windows daemonization: re-spawn with --foreground using CREATE_NO_WINDOW.
-#[cfg(windows)]
-async fn daemonize_windows(socket: Option<String>) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    const DETACHED_PROCESS: u32 = 0x00000008;
-
-    // Check if daemon is already running
-    let pid_path = paths::pid_path();
-    if pid_path.exists() {
-        if let Ok(pid_str) = std::fs::read_to_string(&pid_path) {
-            if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                if is_process_running_windows(pid) {
-                    anyhow::bail!(
-                        "voicr daemon is already running (PID {}). Stop it with: voicr send shutdown",
-                        pid
-                    );
-                }
-            }
-        }
-        // Stale PID file
-        let _ = std::fs::remove_file(&pid_path);
+/// Start the daemon in the background: run this program again with
+/// `--foreground`, detached from the terminal and logging to a file.
+async fn daemonize(config: Arc<Mutex<Config>>, socket: PathBuf) -> Result<()> {
+    if client::is_running(&socket).await {
+        let pid = std::fs::read_to_string(paths::pid_path())
+            .map(|pid| format!(" (PID {})", pid.trim()))
+            .unwrap_or_default();
+        anyhow::bail!(
+            "voicr daemon is already running{}. Stop it with: voicr send shutdown",
+            pid
+        );
     }
 
-    let exe = std::env::current_exe()?;
-    let log_path = paths::daemon_log_path()?;
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)?;
-    let log_file_err = log_file.try_clone()?;
-
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("daemon").arg("--foreground");
-
-    if let Some(ref s) = socket {
-        cmd.arg("--socket").arg(s);
-    }
-
-    if std::env::args().any(|a| a == "--debug" || a == "-d") {
+    let (log_path, log_file) = paths::open_daemon_log()?;
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["daemon", "--foreground", "--socket"])
+        .arg(&socket);
+    // The same global flags as this invocation.
+    let args = Cli::parse();
+    if args.debug {
         cmd.arg("--debug");
     }
-
-    // Forward --cloud if it was set
-    if std::env::args().any(|a| a == "--cloud") {
+    if args.cloud {
         cmd.arg("--cloud");
     }
-
     cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::from(log_file));
-    cmd.stderr(std::process::Stdio::from(log_file_err));
-    cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    // Transcripts are printed to stdout and must not end up in the log.
+    cmd.stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::from(log_file));
 
-    let child = cmd.spawn()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // A new session, so that closing the terminal does not end the daemon.
+        // SAFETY: setsid is async-signal-safe, as required after fork.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        keep_std_handles_private();
+    }
 
-    let socket_display = socket
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(paths::socket_path);
+    let mut child = cmd.spawn()?;
+
+    // Report a daemon that fails to start instead of claiming success.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !client::is_running(&socket).await {
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!(
+                "voicr daemon failed to start ({}). See {}",
+                status,
+                log_path.display()
+            );
+        }
+        if std::time::Instant::now() > deadline {
+            eprintln!("Warning: the daemon is taking long to start.");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 
     eprintln!("voicr daemon started (PID: {})", child.id());
-    eprintln!("Pipe:   {}", socket_display.display());
+    #[cfg(unix)]
+    eprintln!("Socket: {}", socket.display());
+    #[cfg(windows)]
+    eprintln!("Pipe:   {}", socket.display());
     eprintln!("Log:    {}", log_path.display());
+    let web_settings = config.locked().web.clone();
+    if let Some(url) = web::ui_url(&web_settings) {
+        eprintln!("Web UI: {}", url);
+    }
     eprintln!("Stop with: voicr send shutdown");
-
     Ok(())
-}
-
-#[cfg(windows)]
-fn is_process_running_windows(pid: u32) -> bool {
-    let output = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {}", pid), "/NH"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok();
-    output.map_or(false, |o| {
-        String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())
-    })
 }
 
 // ── One-shot transcription ────────────────────────────────────────────────────
@@ -352,10 +310,11 @@ async fn cmd_transcribe(
     no_vad: bool,
     auto_stop: bool,
 ) -> Result<()> {
-    let model_manager = Arc::new(build_model_manager(config.clone(), false)?);
+    let model_manager = Arc::new(build_model_manager(config.clone(), None)?);
 
-    // Ensure VAD model
-    let vad_path = if !no_vad {
+    // Ensure VAD model. `--auto-stop` needs VAD even when the user passed
+    // `--no-vad`, so force the model in that case.
+    let vad_path = if !no_vad || auto_stop {
         match model_manager.ensure_vad_model().await {
             Ok(p) => Some(p),
             Err(e) => {
@@ -370,9 +329,12 @@ async fn cmd_transcribe(
         None
     };
 
+    if auto_stop && vad_path.is_none() {
+        eprintln!("Warning: --auto-stop requires the VAD model; silence will not stop recording.");
+    }
+
     let audio = if let Some(wav_path) = file {
-        // Read from WAV file
-        read_wav_file(&wav_path)?
+        audio_toolkit::read_wav_file(&wav_path)?
     } else {
         // Record from microphone
         record_from_microphone(&config, vad_path.as_deref(), duration, auto_stop)?
@@ -409,43 +371,16 @@ async fn cmd_transcribe(
 
     tm.ensure_model_loaded()?;
 
-    let text = tm.transcribe(audio.clone())?;
+    let text = tm.transcribe(audio)?;
 
-    // Write output
-    let result = if config.lock().unwrap().output.append_newline {
-        format!("{}\n", text)
-    } else {
-        text.clone()
-    };
-
-    match output {
-        Some(path) => {
-            std::fs::write(&path, &result)?;
-            eprintln!("Transcription saved to: {}", path);
-        }
-        None => print!("{}", result),
-    }
-
-    // Save to history if enabled
-    let (history_enabled, history_limit, retention) = {
-        let cfg = config.lock().unwrap();
-        (
-            cfg.history.enabled,
-            cfg.history.limit,
-            cfg.history.retention.clone(),
-        )
-    };
-
-    if history_enabled {
-        let history_manager = managers::history::HistoryManager::new(
-            paths::recordings_dir()?,
-            paths::history_db_path()?,
-            history_limit,
-            retention,
-        )?;
-        history_manager
-            .save_transcription(audio, text, None, None)
-            .await?;
+    // `--output` overrides the configured output method.
+    let settings = config.locked().output.clone();
+    let newline = if settings.append_newline { "\n" } else { "" };
+    if let Some(path) = output {
+        std::fs::write(&path, format!("{}{}", text, newline))?;
+        eprintln!("Transcription saved to: {}", path);
+    } else if !output::deliver(&settings, &text)? {
+        print!("{}{}", text, newline);
     }
 
     Ok(())
@@ -455,33 +390,60 @@ fn record_from_microphone(
     config: &Arc<Mutex<Config>>,
     vad_path: Option<&std::path::Path>,
     duration: u64,
-    _auto_stop: bool,
+    auto_stop: bool,
 ) -> Result<Vec<f32>> {
     use audio_toolkit::{vad::SmoothedVad, AudioRecorder, SileroVad};
 
-    let (vad_enabled, vad_threshold, vad_hangover, vad_prefill, device_name) = {
-        let cfg = config.lock().unwrap();
+    let (vad_enabled, vad_threshold, vad_hangover, vad_prefill, device_name, max_duration_secs) = {
+        let cfg = config.locked();
         (
             cfg.audio.vad_enabled,
             cfg.audio.vad_threshold,
             cfg.audio.vad_hangover_frames,
             cfg.audio.vad_prefill_frames,
             cfg.audio.device.clone(),
+            cfg.audio.max_duration_secs,
         )
     };
 
-    let max_secs = if duration > 0 { duration } else { 300 }; // 5 min hard cap
+    let max_secs = if duration > 0 {
+        duration
+    } else if max_duration_secs > 0 {
+        max_duration_secs
+    } else {
+        300 // 5 min safety cap when nothing else bounds the recording
+    };
 
-    let device = device_name.as_deref().and_then(find_device_by_name);
+    let device = device_name
+        .as_deref()
+        .and_then(microphone::find_input_device);
+    if let (Some(name), None) = (&device_name, &device) {
+        eprintln!("Microphone '{}' not found, using the system default.", name);
+    }
 
     let mut rec = AudioRecorder::new().map_err(|e| anyhow::anyhow!("{}", e))?;
 
-    if vad_enabled {
-        if let Some(path) = vad_path {
-            if path.exists() {
-                if let Ok(silero) = SileroVad::new(path, vad_threshold) {
+    // `--auto-stop` depends on the VAD's speech-end signal, so attach it even
+    // when VAD filtering is disabled in the config.
+    if vad_enabled || auto_stop {
+        match vad_path {
+            Some(path) if path.exists() => match SileroVad::new(path, vad_threshold) {
+                Ok(silero) => {
                     let smoothed = SmoothedVad::new(Box::new(silero), vad_prefill, vad_hangover, 2);
                     rec = rec.with_vad(Box::new(smoothed));
+                }
+                Err(e) => {
+                    if auto_stop {
+                        eprintln!(
+                            "Warning: could not initialize VAD ({}); --auto-stop disabled.",
+                            e
+                        );
+                    }
+                }
+            },
+            _ => {
+                if auto_stop {
+                    eprintln!("Warning: VAD model unavailable; --auto-stop disabled.");
                 }
             }
         }
@@ -492,7 +454,7 @@ fn record_from_microphone(
 
     eprintln!("Recording... (press Ctrl+C to stop)");
 
-    // Wait for duration or Ctrl+C
+    // Wait for duration, silence (auto-stop), or Ctrl+C
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done_clone = done.clone();
 
@@ -506,7 +468,15 @@ fn record_from_microphone(
         if done.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
+        if auto_stop && rec.speech_ended() {
+            eprintln!("Silence detected — stopping.");
+            break;
+        }
         if start.elapsed().as_secs() >= max_secs {
+            break;
+        }
+        if !rec.is_healthy() {
+            eprintln!("The microphone was disconnected.");
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -519,188 +489,41 @@ fn record_from_microphone(
     Ok(audio)
 }
 
-fn read_wav_file(path: &str) -> Result<Vec<f32>> {
-    let mut reader = hound::WavReader::open(path)?;
-    let spec = reader.spec();
-
-    let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader
-            .samples::<f32>()
-            .map(|s| s.map_err(|e| anyhow::anyhow!(e)))
-            .collect::<Result<Vec<_>>>()?,
-        hound::SampleFormat::Int => {
-            let max = (1_i64 << (spec.bits_per_sample - 1)) as f32;
-            match spec.bits_per_sample {
-                16 => reader
-                    .samples::<i16>()
-                    .map(|s| s.map(|v| v as f32 / max).map_err(|e| anyhow::anyhow!(e)))
-                    .collect::<Result<Vec<_>>>()?,
-                32 => reader
-                    .samples::<i32>()
-                    .map(|s| s.map(|v| v as f32 / max).map_err(|e| anyhow::anyhow!(e)))
-                    .collect::<Result<Vec<_>>>()?,
-                _ => anyhow::bail!("Unsupported bit depth: {}", spec.bits_per_sample),
-            }
-        }
-    };
-
-    // Resample to 16kHz if needed
-    if spec.sample_rate != 16000 {
-        eprintln!("Resampling {} Hz → 16000 Hz", spec.sample_rate);
-        use rubato::{FftFixedIn, Resampler};
-        let in_rate = spec.sample_rate as usize;
-        let chunk = 1024usize;
-        let mut resampler = FftFixedIn::<f32>::new(in_rate, 16000, chunk, 1, 1)
-            .map_err(|e| anyhow::anyhow!("resampler init: {}", e))?;
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i + chunk <= samples.len() {
-            let result = resampler
-                .process(&[&samples[i..i + chunk]], None)
-                .map_err(|e| anyhow::anyhow!("resample: {}", e))?;
-            out.extend_from_slice(&result[0]);
-            i += chunk;
-        }
-        if i < samples.len() {
-            let mut tail = samples[i..].to_vec();
-            tail.resize(chunk, 0.0);
-            let result = resampler
-                .process(&[&tail], None)
-                .map_err(|e| anyhow::anyhow!("resample tail: {}", e))?;
-            out.extend_from_slice(&result[0]);
-        }
-        Ok(out)
-    } else {
-        Ok(samples)
-    }
-}
-
 // ── Send command to daemon ────────────────────────────────────────────────────
 
 async fn cmd_send(command: &str, socket: Option<String>, wait: bool) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::UnixStream;
-
-        let socket_path = socket
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(paths::socket_path);
-
-        let mut stream = UnixStream::connect(&socket_path).await.map_err(|_| {
-            anyhow::anyhow!(
-                "Cannot connect to daemon at {:?}. Is it running? Start with: voicr daemon",
-                socket_path
+    let socket = socket.map(PathBuf::from).unwrap_or_else(paths::socket_path);
+    let request = serde_json::json!({"cmd": command});
+    // `status` is a question, so its answer is always shown.
+    let is_status = command == "status";
+    if !wait && !is_status {
+        return client::request_only(&socket, &request).await;
+    }
+    client::request(&socket, &request, |line| {
+        let event = client::event_type(line);
+        // Events about other clients' commands may come first.
+        if is_status && !matches!(event.as_str(), "status" | "error") {
+            return true;
+        }
+        println!("{}", line);
+        !is_status
+            && !matches!(
+                event.as_str(),
+                "transcription" | "error" | "shutdown" | "ok"
             )
-        })?;
-
-        let cmd_json = serde_json::json!({"cmd": command});
-        stream
-            .write_all(format!("{}\n", cmd_json).as_bytes())
-            .await?;
-
-        if wait || command == "status" {
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if reader.read_line(&mut line).await? == 0 {
-                    break;
-                }
-                print!("{}", line);
-
-                if command == "status" {
-                    break;
-                }
-
-                let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_default();
-                let event_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                if matches!(event_type, "transcription" | "error" | "shutdown") {
-                    break;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::windows::named_pipe::ClientOptions;
-
-        let pipe_name =
-            socket.unwrap_or_else(|| paths::socket_path().to_string_lossy().into_owned());
-
-        // Named pipe servers may not be ready yet; retry briefly
-        let mut stream = None;
-        for _ in 0..20 {
-            match ClientOptions::new().open(&pipe_name) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
-                Err(e) if e.raw_os_error() == Some(231) => {
-                    // ERROR_PIPE_BUSY — all instances busy, wait and retry
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                Err(_) => break,
-            }
-        }
-
-        let mut stream = stream.ok_or_else(|| {
-            anyhow::anyhow!(
-                "Cannot connect to daemon at {}. Is it running? Start with: voicr daemon",
-                pipe_name
-            )
-        })?;
-
-        let cmd_json = serde_json::json!({"cmd": command});
-        stream
-            .write_all(format!("{}\n", cmd_json).as_bytes())
-            .await?;
-
-        if wait || command == "status" {
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if reader.read_line(&mut line).await? == 0 {
-                    break;
-                }
-                print!("{}", line);
-
-                if command == "status" {
-                    break;
-                }
-
-                let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_default();
-                let event_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                if matches!(event_type, "transcription" | "error" | "shutdown") {
-                    break;
-                }
-            }
-        }
-
-        return Ok(());
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (command, socket, wait);
-        anyhow::bail!("send command is not supported on this platform");
-    }
+    })
+    .await
 }
 
 // ── Model commands ────────────────────────────────────────────────────────────
 
 async fn cmd_model(config: Arc<Mutex<Config>>, cmd: ModelCommands) -> Result<()> {
-    let model_manager = Arc::new(build_model_manager(config.clone(), false)?);
+    let model_manager = Arc::new(build_model_manager(config.clone(), None)?);
 
     match cmd {
         ModelCommands::List => {
             let models = model_manager.get_available_models();
-            let selected = config.lock().unwrap().model.selected.clone();
+            let selected = config.locked().model.selected.clone();
 
             println!(
                 "{:<32} {:<24} {:>8} {:>8} {:>8}  Status",
@@ -709,12 +532,7 @@ async fn cmd_model(config: Arc<Mutex<Config>>, cmd: ModelCommands) -> Result<()>
             println!("{}", "-".repeat(100));
 
             for m in &models {
-                let status = if m.is_downloading {
-                    format!(
-                        "Downloading ({:.0}%)",
-                        m.partial_size as f64 / (m.size_mb * 1024 * 1024) as f64 * 100.0
-                    )
-                } else if m.is_downloaded {
+                let status = if m.is_downloaded {
                     if m.id == selected {
                         "✓ (active)".to_string()
                     } else {
@@ -758,40 +576,19 @@ async fn cmd_model(config: Arc<Mutex<Config>>, cmd: ModelCommands) -> Result<()>
 
             println!("Downloading {} ({} MB)...", info.name, info.size_mb);
 
-            let last_pct = Arc::new(Mutex::new(0u64));
-            let progress_cb: Arc<dyn Fn(managers::model::DownloadProgress) + Send + Sync> = {
-                let last_pct = last_pct.clone();
-                Arc::new(move |p| {
-                    let pct = p.percentage as u64;
-                    let mut last = last_pct.lock().unwrap();
-                    if pct >= *last + 5 || pct == 100 {
-                        eprint!(
-                            "\r  {:.1}% ({:.1} / {:.1} MB)",
-                            p.percentage,
-                            p.downloaded as f64 / 1_048_576.0,
-                            p.total as f64 / 1_048_576.0,
-                        );
-                        *last = pct;
-                    }
-                })
-            };
-
             // Rebuild with progress callback
-            let mm = Arc::new(build_model_manager_with_cb(
-                config.clone(),
-                false,
-                Some(progress_cb),
-            )?);
+            let mm = build_model_manager(config.clone(), Some(setup::progress_printer()))?;
 
             mm.download_model(&model_id).await?;
             eprintln!();
             println!("✓ Downloaded '{}'", model_id);
 
             // Auto-set as active if none selected
-            let selected = config.lock().unwrap().model.selected.clone();
+            let selected = config.locked().model.selected.clone();
             if selected.is_empty() {
                 mm.set_active_model(&model_id)?;
                 println!("✓ Set '{}' as active model.", model_id);
+                client::notify_config_changed().await;
             }
         }
 
@@ -823,6 +620,7 @@ async fn cmd_model(config: Arc<Mutex<Config>>, cmd: ModelCommands) -> Result<()>
             }
 
             model_manager.set_active_model(&model_id)?;
+            client::notify_config_changed().await;
             println!("✓ Active model set to '{}'", model_id);
         }
 
@@ -850,17 +648,19 @@ async fn cmd_model(config: Arc<Mutex<Config>>, cmd: ModelCommands) -> Result<()>
 
 // ── Config commands ───────────────────────────────────────────────────────────
 
-fn cmd_config(config: Arc<Mutex<Config>>, cmd: ConfigCommands) -> Result<()> {
+async fn cmd_config(config: Arc<Mutex<Config>>, cmd: ConfigCommands) -> Result<()> {
     match cmd {
         ConfigCommands::Show => {
-            let cfg = config.lock().unwrap();
+            let cfg = config.locked();
             let toml = toml::to_string_pretty(&*cfg)?;
             println!("{}", toml);
         }
         ConfigCommands::Set { key, value } => {
-            let mut cfg = config.lock().unwrap();
-            config::set_config_key(&mut cfg, &key, &value)?;
-            config::save_config(&cfg)?;
+            config::update_config(&config, |cfg| {
+                config::set_config_key(cfg, &key, &value)?;
+                cfg.validate()
+            })?;
+            client::notify_config_changed().await;
             println!("✓ Set {} = {}", key, value);
         }
         ConfigCommands::Path => {
@@ -872,22 +672,13 @@ fn cmd_config(config: Arc<Mutex<Config>>, cmd: ConfigCommands) -> Result<()> {
 
 // ── History commands ──────────────────────────────────────────────────────────
 
-async fn cmd_history(config: Arc<Mutex<Config>>, cmd: HistoryCommands) -> Result<()> {
-    let (history_limit, retention) = {
-        let cfg = config.lock().unwrap();
-        (cfg.history.limit, cfg.history.retention.clone())
-    };
-
-    let history = managers::history::HistoryManager::new(
-        paths::recordings_dir()?,
-        paths::history_db_path()?,
-        history_limit,
-        retention,
-    )?;
+fn cmd_history(config: Arc<Mutex<Config>>, cmd: HistoryCommands) -> Result<()> {
+    let settings = config.locked().history.clone();
+    let history = managers::history::HistoryManager::open(&paths::data_dir()?, &settings)?;
 
     match cmd {
         HistoryCommands::List { limit } => {
-            let entries = history.get_history_entries().await?;
+            let entries = history.get_history_entries()?;
             let shown = entries.iter().take(limit);
 
             println!("{:<6} {:<8} {:<32} Transcription", "ID", "Saved", "Date");
@@ -899,7 +690,7 @@ async fn cmd_history(config: Arc<Mutex<Config>>, cmd: HistoryCommands) -> Result
                     .chars()
                     .take(50)
                     .collect::<String>();
-                let preview = if entry.transcription_text.len() > 50 {
+                let preview = if entry.transcription_text.chars().count() > 50 {
                     format!("{}...", preview)
                 } else {
                     preview
@@ -918,7 +709,7 @@ async fn cmd_history(config: Arc<Mutex<Config>>, cmd: HistoryCommands) -> Result
             }
         }
 
-        HistoryCommands::Get { id } => match history.get_entry_by_id(id).await? {
+        HistoryCommands::Get { id } => match history.get_entry_by_id(id)? {
             Some(entry) => {
                 println!("ID:          {}", entry.id);
                 println!("Date:        {}", entry.title);
@@ -939,17 +730,17 @@ async fn cmd_history(config: Arc<Mutex<Config>>, cmd: HistoryCommands) -> Result
         },
 
         HistoryCommands::Delete { id } => {
-            history.delete_entry(id).await?;
+            history.delete_entry(id)?;
             println!("✓ Deleted entry {}", id);
         }
 
         HistoryCommands::Save { id } => {
-            history.toggle_saved_status(id).await?;
+            history.toggle_saved_status(id)?;
             println!("✓ Toggled saved status for entry {}", id);
         }
 
         HistoryCommands::Export { output } => {
-            let entries = history.get_history_entries().await?;
+            let entries = history.get_history_entries()?;
             let json = serde_json::to_string_pretty(&entries)?;
             match output {
                 Some(path) => {
@@ -1013,32 +804,54 @@ async fn cmd_hotkey(
     combo: Option<String>,
     no_paste: bool,
 ) -> Result<()> {
-    let model_manager = Arc::new(build_model_manager(config.clone(), false)?);
+    let model_manager = Arc::new(build_model_manager(config.clone(), None)?);
 
     // VAD not needed in push-to-talk mode — hotkey controls recording boundaries
     tokio::task::spawn_blocking(move || hotkey::run_hotkey(config, model_manager, combo, no_paste))
         .await?
 }
 
+/// Detect the spoken language in a WAV file with the VoxLingua107 detector.
+fn cmd_lid(config: Arc<Mutex<Config>>, file: String) -> Result<()> {
+    let model_manager = Arc::new(build_model_manager(config, None)?);
+    let info = model_manager
+        .get_lid_model()
+        .ok_or_else(|| anyhow::anyhow!("Language detector model is not registered"))?;
+
+    if !info.is_downloaded {
+        anyhow::bail!(
+            "Language detector not downloaded. Download it from the Web UI \
+             (Transcription → Auto language detection) and try again."
+        );
+    }
+
+    let audio = audio_toolkit::read_wav_file(&file)?;
+    if audio.is_empty() {
+        anyhow::bail!("No audio in {}", file);
+    }
+
+    let dir = model_manager.get_model_path(managers::model::LID_MODEL_ID)?;
+    let mut engine = managers::language_id::LanguageIdEngine::new();
+    engine.load_model(&dir)?;
+
+    let scores = engine.detect(&audio)?;
+    if scores.is_empty() {
+        anyhow::bail!("Language detector returned no scores");
+    }
+
+    println!("{:<6} {:>7}", "code", "confidence");
+    for (code, probability) in scores.iter().take(5) {
+        println!("{:<6} {:>6.1}%", code, probability * 100.0);
+    }
+
+    Ok(())
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn build_model_manager(config: Arc<Mutex<Config>>, _verbose: bool) -> Result<ModelManager> {
-    build_model_manager_with_cb(config, _verbose, None)
-}
-
-fn build_model_manager_with_cb(
+fn build_model_manager(
     config: Arc<Mutex<Config>>,
-    _verbose: bool,
     progress_cb: Option<Arc<dyn Fn(managers::model::DownloadProgress) + Send + Sync>>,
 ) -> Result<ModelManager> {
-    let models_dir = paths::models_dir()?;
-    ModelManager::new(models_dir, config, progress_cb)
-}
-
-fn find_device_by_name(name: &str) -> Option<cpal::Device> {
-    audio_toolkit::list_input_devices()
-        .ok()?
-        .into_iter()
-        .find(|d| d.name == name)
-        .map(|d| d.device)
+    ModelManager::new(paths::models_dir()?, config, progress_cb)
 }

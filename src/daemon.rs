@@ -1,43 +1,60 @@
-/// Voicr daemon – listens on a named pipe (Windows) or Unix socket and processes voice commands.
-///
-/// Protocol: newline-delimited JSON.
-///
-/// Commands (client → daemon):
-///   {"cmd":"start"}                          Start recording
-///   {"cmd":"stop"}                           Stop recording, transcribe, emit result
-///   {"cmd":"toggle"}                         Start if idle, stop if recording
-///   {"cmd":"cancel"}                         Cancel current recording
-///   {"cmd":"status"}                         Query daemon state
-///   {"cmd":"models"}                         List available models
-///   {"cmd":"set","key":"<k>","value":"<v>"}  Set a config key (e.g. model.selected)
-///   {"cmd":"shutdown"}                       Shut the daemon down gracefully
-///
-/// Events (daemon → all connected clients):
-///   {"type":"recording","state":"started"}
-///   {"type":"recording","state":"stopped"}
-///   {"type":"transcribing"}
-///   {"type":"transcription","text":"..."}
-///   {"type":"model_status","status":"loading","model_id":"..."}
-///   {"type":"model_status","status":"loaded","model_id":"...","model_name":"..."}
-///   {"type":"model_status","status":"unloaded"}
-///   {"type":"models","models":[...]}
-///   {"type":"ok","message":"..."}
-///   {"type":"error","message":"..."}
-///   {"type":"status","state":"idle"|"recording"|"transcribing","model":"..."}
-///   {"type":"shutdown"}
-use crate::audio_toolkit::AudioRecorder;
+//! Voicr daemon – listens on a named pipe (Windows) or Unix socket and processes voice commands.
+//!
+//! Protocol: newline-delimited JSON.
+//!
+//! Commands (client → daemon):
+//!   {"cmd":"start"}                          Start recording
+//!   {"cmd":"stop"}                           Stop recording, transcribe, emit result
+//!   {"cmd":"toggle"}                         Start if idle, stop if recording
+//!   {"cmd":"cancel"}                         Cancel current recording
+//!   {"cmd":"status"}                         Query daemon state
+//!   {"cmd":"models"}                         List available models
+//!   {"cmd":"set","key":"<k>","value":"<v>"}  Set a config key (e.g. model.selected)
+//!   {"cmd":"reload"}                         Re-read the config file
+//!   {"cmd":"shutdown"}                       Shut the daemon down gracefully
+//!
+//! Events (daemon → all connected clients):
+//!   {"type":"recording","state":"started"}
+//!   {"type":"recording","state":"stopped"}
+//!   {"type":"recording","state":"cancelled"}
+//!   {"type":"transcribing"}
+//!   {"type":"transcription","text":"..."}
+//!   {"type":"model_status","status":"loading","model_id":"..."}
+//!   {"type":"model_status","status":"loaded","model_id":"...","model_name":"..."}
+//!   {"type":"model_status","status":"unloaded"}
+//!   {"type":"models","models":[...]}
+//!   {"type":"ok","message":"..."}
+//!   {"type":"error","message":"..."}
+//!   {"type":"status","state":"idle"|"recording"|"transcribing","model":"..."}
+//!   {"type":"shutdown"}
+
+use crate::audio_toolkit::sound::{play, Sound};
 use crate::config::Config;
-use crate::managers::model::ModelManager;
+use crate::managers::language_id::LanguageIdEngine;
+use crate::managers::model::{ModelManager, LID_MODEL_ID};
 use crate::managers::transcription::TranscriptionManager;
+use crate::microphone::Microphone;
+use crate::sync::LockExt;
 use anyhow::Result;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-use tokio::sync::mpsc::UnboundedSender;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc::Sender;
 use tokio::sync::Notify;
+
+pub mod ipc;
+
+#[cfg(windows)]
+mod badge;
+#[cfg(windows)]
+mod float;
+#[cfg(windows)]
+mod menu;
+#[cfg(windows)]
+mod tray;
 
 // ── Protocol types ─────────────────────────────────────────────────────────────
 
@@ -85,19 +102,168 @@ enum Event {
 
 // ── Daemon state ───────────────────────────────────────────────────────────────
 
-#[derive(Clone, PartialEq)]
-enum DaemonState {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DaemonState {
     Idle,
     Recording,
     Transcribing,
 }
 
+impl DaemonState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DaemonState::Idle => "idle",
+            DaemonState::Recording => "recording",
+            DaemonState::Transcribing => "transcribing",
+        }
+    }
+}
+
+/// The recording currently in progress, if any.
+///
+/// State, id and model live under one lock so that every transition is atomic:
+/// two callers can never both start, or both stop, the same take.
+struct Take {
+    state: DaemonState,
+    /// Increases with every take, so that work started for one take can tell
+    /// whether it is still the current one.
+    id: u64,
+    /// The model chosen for this take by a profile hotkey, by language
+    /// detection, or from the config. The configured model itself is never
+    /// changed by a take.
+    model: Option<String>,
+}
+
+impl Take {
+    /// Idle → Recording. `None` if a take is already in progress.
+    fn begin(&mut self, model: Option<String>) -> Option<u64> {
+        if self.state != DaemonState::Idle {
+            return None;
+        }
+        self.state = DaemonState::Recording;
+        self.id += 1;
+        self.model = model;
+        Some(self.id)
+    }
+
+    /// Recording → Transcribing. `None` if nothing is being recorded.
+    fn end(&mut self) -> Option<(u64, Option<String>)> {
+        if self.state != DaemonState::Recording {
+            return None;
+        }
+        self.state = DaemonState::Transcribing;
+        Some((self.id, self.model.take()))
+    }
+
+    /// Back to Idle, unless a newer take has begun.
+    fn finish(&mut self, id: u64) {
+        if self.id == id {
+            self.state = DaemonState::Idle;
+        }
+    }
+
+    /// Change the model of a take, only while it is still being recorded.
+    fn set_model(&mut self, id: u64, model: &str) -> bool {
+        let is_recording = self.id == id && self.state == DaemonState::Recording;
+        if is_recording {
+            self.model = Some(model.to_string());
+        }
+        is_recording
+    }
+}
+
+/// What happens to the text of a finished take.
+#[derive(Clone, Copy, PartialEq)]
+enum Delivery {
+    /// Paste it into the focused window (hotkey, tray).
+    Paste,
+    /// Only report it to connected clients and on stdout (socket commands).
+    Report,
+}
+
+/// Everything the daemon's threads share.
+pub struct Daemon {
+    pub config: Arc<Mutex<Config>>,
+    pub models: Arc<ModelManager>,
+    pub transcriber: TranscriptionManager,
+    clients: Clients,
+    take: Mutex<Take>,
+    /// Lock order: `microphone` before `take`, never the other way round.
+    microphone: Mutex<Microphone>,
+    /// Loaded on first use.
+    language_detector: Mutex<LanguageIdEngine>,
+    shutdown: Notify,
+}
+
+/// Resets the daemon to `Idle` when dropped — including when the transcription
+/// thread panics. Without this, a panic could leave the daemon permanently in
+/// `Transcribing` and refuse every new recording.
+struct FinishOnDrop<'a>(&'a Daemon, u64);
+
+impl Drop for FinishOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.take.locked().finish(self.1);
+    }
+}
+
 // ── Client broadcast infrastructure ───────────────────────────────────────────
 
-static CLIENT_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Connected clients. A client that does not read its events is disconnected
+/// once this many are waiting, so it cannot make the daemon grow forever.
+const CLIENT_QUEUE: usize = 256;
 
-/// Each entry is (client_id, sender). broadcast() retains only live senders.
-type Clients = Arc<Mutex<Vec<(u64, UnboundedSender<String>)>>>;
+/// Longest accepted command line.
+const MAX_COMMAND_BYTES: u64 = 64 * 1024;
+
+/// A client id and the lines waiting to be sent to it.
+type Client = (u64, Sender<String>);
+
+#[derive(Clone, Default)]
+struct Clients(Arc<Mutex<Vec<Client>>>);
+
+impl Clients {
+    fn add(&self, tx: Sender<String>) -> u64 {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        self.0.locked().push((id, tx));
+        id
+    }
+
+    fn remove(&self, id: u64) {
+        self.0.locked().retain(|(client, _)| *client != id);
+    }
+
+    fn broadcast(&self, event: &Event) {
+        let line = event.to_line();
+        self.0
+            .locked()
+            .retain(|(_, tx)| tx.try_send(line.clone()).is_ok());
+    }
+}
+
+impl Event {
+    fn to_line(&self) -> String {
+        match serde_json::to_string(self) {
+            Ok(json) => format!("{}\n", json),
+            Err(e) => {
+                error!("Failed to serialize event: {}", e);
+                String::new()
+            }
+        }
+    }
+
+    fn error(message: impl Into<String>) -> Self {
+        Event::Error {
+            message: message.into(),
+        }
+    }
+
+    fn recording(state: &str) -> Self {
+        Event::Recording {
+            state: state.to_string(),
+        }
+    }
+}
 
 /// Every graceful shutdown arms a short timer that force-exits the process.
 ///
@@ -119,674 +285,589 @@ fn arm_forced_exit() {
         .ok();
 }
 
-fn broadcast(clients: &Clients, event: &Event) {
-    let json = match serde_json::to_string(event) {
-        Ok(j) => format!("{}\n", j),
-        Err(e) => {
-            error!("Failed to serialize event: {}", e);
-            return;
-        }
-    };
-    let mut list = clients.lock().unwrap();
-    list.retain(|(_, tx)| tx.send(json.clone()).is_ok());
-}
-
 // ── Main daemon entry point ────────────────────────────────────────────────────
 
 pub async fn run_daemon(
-    socket_path: PathBuf,
+    mut endpoint: ipc::Endpoint,
     config: Arc<Mutex<Config>>,
-    model_manager: Arc<ModelManager>,
+    models: Arc<ModelManager>,
     download_progress: crate::web::DownloadProgressMap,
 ) -> Result<()> {
-    let clients: Clients = Arc::new(Mutex::new(Vec::new()));
-    let shutdown_flag = Arc::new(AtomicBool::new(false));
-    let shutdown_notify = Arc::new(Notify::new());
-
-    // Build status callback that broadcasts model events to all clients
-    let clients_for_status = clients.clone();
-    let status_cb: crate::managers::transcription::StatusCallback = Arc::new(move |status| {
-        use crate::managers::transcription::ModelStatus;
-        let event = match status {
-            ModelStatus::Loading { model_id } => Event::ModelStatus {
-                status: "loading".to_string(),
-                model_id: Some(model_id),
-                model_name: None,
-            },
-            ModelStatus::Loaded {
-                model_id,
-                model_name,
-            } => Event::ModelStatus {
-                status: "loaded".to_string(),
-                model_id: Some(model_id),
-                model_name: Some(model_name),
-            },
-            ModelStatus::Unloaded => Event::ModelStatus {
-                status: "unloaded".to_string(),
-                model_id: None,
-                model_name: None,
-            },
-            ModelStatus::Error { message, .. } => Event::Error { message },
-        };
-        broadcast(&clients_for_status, &event);
+    let clients = Clients::default();
+    let transcriber = TranscriptionManager::new(
+        models.clone(),
+        config.clone(),
+        Some(status_events(&clients)),
+    )?;
+    let daemon = Arc::new(Daemon {
+        microphone: Mutex::new(Microphone::new(config.clone())),
+        config,
+        models,
+        transcriber,
+        clients,
+        take: Mutex::new(Take {
+            state: DaemonState::Idle,
+            id: 0,
+            model: None,
+        }),
+        language_detector: Mutex::new(LanguageIdEngine::new()),
+        shutdown: Notify::new(),
     });
 
-    let transcription_manager = Arc::new(TranscriptionManager::new(
-        model_manager.clone(),
-        config.clone(),
-        Some(status_cb),
-    )?);
-
-    // Load model at startup
+    // Ctrl+C / SIGTERM
     {
-        let tm = transcription_manager.clone();
-        let clients_clone = clients.clone();
+        let daemon = daemon.clone();
+        ctrlc::set_handler(move || {
+            info!("Shutdown signal received");
+            daemon.shut_down();
+        })
+        .ok();
+    }
+
+    daemon.preload_model();
+
+    let settings = daemon.config.locked().clone();
+
+    // Local config web UI (127.0.0.1 only)
+    if settings.web.enabled {
+        crate::web::spawn(
+            daemon.clone(),
+            download_progress,
+            tokio::runtime::Handle::current(),
+            settings.web.port,
+        );
+    }
+
+    // Pre-open the microphone so the first hotkey press is instant. In the
+    // background: a slow audio driver must not hold up the rest.
+    {
+        let daemon = daemon.clone();
         std::thread::spawn(move || {
-            if let Err(e) = tm.ensure_model_loaded() {
-                broadcast(
-                    &clients_clone,
-                    &Event::Error {
-                        message: format!("Model load failed: {}", e),
-                    },
-                );
-                error!("Failed to load model: {}", e);
+            if let Err(e) = daemon.microphone.locked().warm_up() {
+                warn!("{} (will try again on the first recording)", e);
             }
         });
     }
 
-    // Start the local config web UI (127.0.0.1 only)
-    {
-        let (web_enabled, web_port) = {
-            let cfg = config.lock().unwrap();
-            (cfg.web.enabled, cfg.web.port)
-        };
-        if web_enabled {
-            let runtime_handle = tokio::runtime::Handle::current();
-            crate::web::spawn(
-                config.clone(),
-                model_manager.clone(),
-                download_progress,
-                runtime_handle,
-                web_port,
-            );
-        }
-    }
-
-    // Set up Ctrl+C / SIGTERM to shutdown gracefully
-    let shutdown_clone = shutdown_flag.clone();
-    let notify_clone = shutdown_notify.clone();
-    ctrlc::set_handler(move || {
-        info!("Shutdown signal received");
-        shutdown_clone.store(true, Ordering::Relaxed);
-        notify_clone.notify_one();
-        arm_forced_exit();
-    })
-    .ok();
-
-    let state = Arc::new(Mutex::new(DaemonState::Idle));
-    let recorder: Arc<Mutex<Option<AudioRecorder>>> = Arc::new(Mutex::new(None));
-
-    // ── Spawn hotkey listener for hold-to-talk ──────────────────────────────────
-    {
-        let combo_str = config.lock().unwrap().hotkey.combo.clone();
-        let clients_hk = clients.clone();
-        let state_hk = state.clone();
-        let recorder_hk = recorder.clone();
-        let tm_hk = transcription_manager.clone();
-        let config_hk = config.clone();
-
-        if let Ok(hotkey) = crate::hotkey::parse_combo(&combo_str) {
-            let (tx, rx) = std::sync::mpsc::channel::<crate::hotkey::HotkeySignal>();
-
-            // Start evdev listener (Linux), fall back to rdev on all other platforms
-            #[cfg(target_os = "linux")]
-            let hotkey_ok = {
-                let evdev_ok = crate::hotkey::spawn_evdev_listener_pub(&hotkey, tx.clone());
-                if !evdev_ok
-                    && crate::hotkey::detect_display_server() == crate::hotkey::DisplayServer::X11
-                {
-                    crate::hotkey::spawn_rdev_listener(&hotkey, tx.clone());
-                    true
-                } else {
-                    evdev_ok
-                }
-            };
-            #[cfg(not(target_os = "linux"))]
-            let hotkey_ok = {
-                crate::hotkey::spawn_rdev_listener(&hotkey, tx.clone());
-                true
-            };
-
-            if hotkey_ok {
-                info!("Hotkey [{}] active (hold-to-talk)", combo_str);
-            } else {
-                warn!(
-                    "Hotkey [{}] not available — use socket commands instead",
-                    combo_str
-                );
-            }
-
-            // Process hotkey signals in a background thread
-            std::thread::spawn(move || {
-                for signal in rx {
-                    if signal {
-                        // Key pressed → start recording
-                        do_start_recording(&clients_hk, &state_hk, &recorder_hk, &config_hk);
-                    } else {
-                        // Key released → stop + transcribe + paste
-                        do_stop_transcribe_paste(
-                            &clients_hk,
-                            &state_hk,
-                            &recorder_hk,
-                            &tm_hk,
-                            &config_hk,
-                        );
-                    }
-                }
-            });
-        } else {
-            warn!("Invalid hotkey combo '{}', hotkey disabled", combo_str);
-        }
-    }
-
-    // ── Platform-specific IPC accept loop ──────────────────────────────────────
-
-    #[cfg(unix)]
-    {
-        // Remove stale socket file
-        if socket_path.exists() {
-            std::fs::remove_file(&socket_path)?;
-        }
-        let listener = tokio::net::UnixListener::bind(&socket_path)?;
-        info!("Daemon listening on {:?}", socket_path);
-
-        loop {
-            let conn = tokio::select! {
-                result = listener.accept() => match result {
-                    Ok((stream, _)) => stream,
-                    Err(e) => { error!("Accept error: {}", e); continue; }
-                },
-                _ = shutdown_notify.notified() => break,
-            };
-
-            let clients_c = clients.clone();
-            let state_c = state.clone();
-            let tm_c = transcription_manager.clone();
-            let mm_c = model_manager.clone();
-            let config_c = config.clone();
-            let recorder_c = recorder.clone();
-            let notify_c = shutdown_notify.clone();
-            let flag_c = shutdown_flag.clone();
-
-            tokio::spawn(handle_client(
-                conn, clients_c, state_c, tm_c, mm_c, config_c, recorder_c, notify_c, flag_c,
-            ));
-        }
-
-        let _ = std::fs::remove_file(&socket_path);
-    }
+    start_hotkeys(&daemon, &settings);
 
     #[cfg(windows)]
     {
-        use std::mem;
-        use tokio::net::windows::named_pipe::ServerOptions;
+        if settings.tray.enabled {
+            tray::spawn(daemon.clone());
+        }
+        if settings.float.enabled {
+            float::spawn(daemon.clone());
+        }
+    }
+    #[cfg(not(windows))]
+    if settings.tray.enabled || settings.float.enabled {
+        info!("Desktop status icons are currently Windows-only; use the Web UI on this platform");
+    }
 
-        let pipe_name = socket_path.to_string_lossy().into_owned();
-        info!("Daemon listening on {}", pipe_name);
-
-        let mut server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&pipe_name)?;
-
-        loop {
-            let did_connect = tokio::select! {
-                result = server.connect() => match result {
-                    Ok(()) => true,
-                    Err(e) => { error!("Pipe accept error: {}", e); break; }
-                },
-                _ = shutdown_notify.notified() => false,
-            };
-
-            if !did_connect {
-                break;
+    info!("Daemon ready");
+    loop {
+        let connection = tokio::select! {
+            result = endpoint.accept() => result,
+            _ = daemon.shutdown.notified() => break,
+        };
+        match connection {
+            Ok(stream) => {
+                tokio::spawn(handle_client(daemon.clone(), stream));
             }
-
-            // Create next server instance before handing off the connected one
-            let next = match ServerOptions::new().create(&pipe_name) {
-                Ok(s) => s,
-                Err(e) => {
-                    error!("Failed to create next pipe instance: {}", e);
-                    break;
-                }
-            };
-            let connected = mem::replace(&mut server, next);
-
-            if shutdown_flag.load(Ordering::Relaxed) {
-                break;
+            Err(e) => {
+                error!("Could not accept a client: {}", e);
+                // E.g. out of file handles; do not spin until that passes.
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
-
-            let clients_c = clients.clone();
-            let state_c = state.clone();
-            let tm_c = transcription_manager.clone();
-            let mm_c = model_manager.clone();
-            let config_c = config.clone();
-            let recorder_c = recorder.clone();
-            let notify_c = shutdown_notify.clone();
-            let flag_c = shutdown_flag.clone();
-
-            tokio::spawn(handle_client(
-                connected, clients_c, state_c, tm_c, mm_c, config_c, recorder_c, notify_c, flag_c,
-            ));
         }
     }
 
-    broadcast(&clients, &Event::Shutdown);
-    info!("Daemon shut down");
     Ok(())
+}
+
+/// Forward model status changes to all connected clients.
+fn status_events(clients: &Clients) -> crate::managers::transcription::StatusCallback {
+    use crate::managers::transcription::ModelStatus;
+    let clients = clients.clone();
+    Arc::new(move |status| {
+        let (status, model_id, model_name) = match status {
+            ModelStatus::Loading { model_id } => ("loading", Some(model_id), None),
+            ModelStatus::Loaded {
+                model_id,
+                model_name,
+            } => ("loaded", Some(model_id), Some(model_name)),
+            ModelStatus::Unloaded => ("unloaded", None, None),
+            ModelStatus::Error { message, .. } => {
+                clients.broadcast(&Event::Error { message });
+                return;
+            }
+        };
+        clients.broadcast(&Event::ModelStatus {
+            status: status.to_string(),
+            model_id,
+            model_name,
+        });
+    })
+}
+
+fn start_hotkeys(daemon: &Arc<Daemon>, settings: &Config) {
+    let combo = &settings.hotkey.combo;
+    let main = match crate::hotkey::parse_combo(combo) {
+        Ok(hotkey) => hotkey,
+        Err(e) => {
+            warn!("Hotkeys disabled, invalid hotkey.combo: {}", e);
+            return;
+        }
+    };
+    let bindings = crate::hotkey::build_bindings(main, &settings.hotkey.profiles);
+    let profile_count = bindings.len() - 1;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    if crate::hotkey::spawn_listener(bindings, tx) {
+        info!(
+            "Hotkey [{}] active (hold-to-talk), {} language profile(s)",
+            combo, profile_count
+        );
+    } else {
+        warn!(
+            "Hotkey [{}] not available — use socket commands instead",
+            combo
+        );
+    }
+
+    let daemon = daemon.clone();
+    std::thread::spawn(move || {
+        for signal in rx {
+            if signal.start {
+                daemon.start_recording(signal.model);
+            } else {
+                daemon.stop_recording(Delivery::Paste);
+            }
+        }
+    });
 }
 
 // ── Per-client handler ────────────────────────────────────────────────────────
 
-async fn handle_client<S>(
-    stream: S,
-    clients: Clients,
-    state: Arc<Mutex<DaemonState>>,
-    transcription_manager: Arc<TranscriptionManager>,
-    model_manager: Arc<ModelManager>,
-    config: Arc<Mutex<Config>>,
-    recorder: Arc<Mutex<Option<AudioRecorder>>>,
-    shutdown_notify: Arc<Notify>,
-    shutdown_flag: Arc<AtomicBool>,
-) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+async fn handle_client<S>(daemon: Arc<Daemon>, stream: S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
 {
     let (read_half, mut write_half) = tokio::io::split(stream);
 
-    // Channel used both for broadcast messages and direct responses to this client
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let client_id = CLIENT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    clients.lock().unwrap().push((client_id, tx.clone()));
+    // Carries both broadcasts and direct responses to this client.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(CLIENT_QUEUE);
+    let client_id = daemon.clients.add(tx.clone());
 
-    // Writer task: drains the channel and writes to the stream
     tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if write_half.write_all(msg.as_bytes()).await.is_err() {
-                break;
+        while let Some(line) = rx.recv().await {
+            let write = write_half.write_all(line.as_bytes());
+            match tokio::time::timeout(Duration::from_secs(10), write).await {
+                Ok(Ok(())) => {}
+                _ => break, // gone, or not reading
             }
         }
     });
 
-    // Reader loop
     let mut reader = tokio::io::BufReader::new(read_half);
     let mut line = String::new();
-
     loop {
         line.clear();
-        match reader.read_line(&mut line).await {
-            Ok(0) => break, // EOF — client disconnected
-            Err(_) => break,
+        let mut limited = (&mut reader).take(MAX_COMMAND_BYTES);
+        let read = tokio::select! {
+            read = limited.read_line(&mut line) => read,
+            _ = tx.closed() => break,
+        };
+        match read {
+            Ok(0) | Err(_) => break,
+            Ok(n) if n as u64 == MAX_COMMAND_BYTES && !line.ends_with('\n') => {
+                let _ = tx.try_send(Event::error("Command too long").to_line());
+                break;
+            }
             Ok(_) => {}
         }
-
-        let trimmed = line.trim_end();
-        if trimmed.is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
 
-        let cmd: Command = match serde_json::from_str(trimmed) {
-            Ok(c) => c,
-            Err(e) => {
-                let event = Event::Error {
-                    message: format!("Invalid command JSON: {}", e),
-                };
-                let json = serde_json::to_string(&event).unwrap_or_default();
-                let _ = tx.send(format!("{}\n", json));
-                continue;
+        let response = match serde_json::from_str::<Command>(&line) {
+            Ok(command) => {
+                debug!("Received command: {}", command.cmd);
+                // Commands may wait for the audio device or the disk.
+                let daemon = daemon.clone();
+                tokio::task::spawn_blocking(move || daemon.run_command(command))
+                    .await
+                    .unwrap_or_else(|_| Some(Event::error("Internal error")))
             }
+            Err(e) => Some(Event::error(format!("Invalid command JSON: {}", e))),
         };
+        if let Some(event) = response {
+            let _ = tx.try_send(event.to_line());
+        }
+    }
 
-        debug!("Received command: {}", cmd.cmd);
+    daemon.clients.remove(client_id);
+}
 
-        match cmd.cmd.as_str() {
-            "start" => {
-                do_start_recording(&clients, &state, &recorder, &config);
-            }
-            "stop" => {
-                do_stop_and_transcribe(
-                    &clients,
-                    &state,
-                    &recorder,
-                    &transcription_manager,
-                    &config,
-                );
-            }
-            "toggle" => {
-                let current = state.lock().unwrap().clone();
-                match current {
-                    DaemonState::Idle => do_start_recording(&clients, &state, &recorder, &config),
-                    DaemonState::Recording => do_stop_and_transcribe(
-                        &clients,
-                        &state,
-                        &recorder,
-                        &transcription_manager,
-                        &config,
-                    ),
-                    DaemonState::Transcribing => {
-                        broadcast(
-                            &clients,
-                            &Event::Error {
-                                message: "Already transcribing, please wait".to_string(),
-                            },
-                        );
-                    }
-                }
-            }
-            "cancel" => {
-                let current = state.lock().unwrap().clone();
-                if current == DaemonState::Recording {
-                    let mut rec = recorder.lock().unwrap();
-                    if let Some(ref mut r) = *rec {
-                        let _ = r.stop();
-                        let _ = r.close();
-                    }
-                    *rec = None;
-                    *state.lock().unwrap() = DaemonState::Idle;
-                    broadcast(
-                        &clients,
-                        &Event::Recording {
-                            state: "cancelled".to_string(),
-                        },
-                    );
-                }
-            }
+impl Daemon {
+    /// Run a client's command. Returns the event meant for that client alone;
+    /// everything that concerns all clients is broadcast.
+    fn run_command(self: &Arc<Self>, command: Command) -> Option<Event> {
+        match command.cmd.as_str() {
+            "start" => self.start_recording(None),
+            "stop" => self.stop_recording(Delivery::Report),
+            "toggle" => match self.state() {
+                DaemonState::Idle => self.start_recording(None),
+                DaemonState::Recording => self.stop_recording(Delivery::Report),
+                DaemonState::Transcribing => self
+                    .clients
+                    .broadcast(&Event::error("Already transcribing, please wait")),
+            },
+            "cancel" => self.cancel_recording(),
             "status" => {
-                let current = state.lock().unwrap().clone();
-                let model = transcription_manager
-                    .get_current_model()
-                    .unwrap_or_default();
-                let state_str = match current {
-                    DaemonState::Idle => "idle",
-                    DaemonState::Recording => "recording",
-                    DaemonState::Transcribing => "transcribing",
-                };
-                let event = Event::Status {
-                    state: state_str.to_string(),
-                    model,
-                };
-                let json = serde_json::to_string(&event).unwrap_or_default();
-                let _ = tx.send(format!("{}\n", json));
+                return Some(Event::Status {
+                    state: self.state().as_str().to_string(),
+                    model: self.transcriber.get_current_model().unwrap_or_default(),
+                })
             }
             "models" => {
-                let models = model_manager.get_available_models();
-                let event = Event::Models { models };
-                let json = serde_json::to_string(&event).unwrap_or_default();
-                let _ = tx.send(format!("{}\n", json));
+                return Some(Event::Models {
+                    models: self.models.get_available_models(),
+                })
             }
-            "set" => {
-                if cmd.key.is_empty() {
-                    let event = Event::Error {
-                        message: "set requires \"key\" and \"value\" fields".to_string(),
-                    };
-                    let json = serde_json::to_string(&event).unwrap_or_default();
-                    let _ = tx.send(format!("{}\n", json));
-                } else {
-                    let result = {
-                        let mut cfg = config.lock().unwrap();
-                        crate::config::set_config_key(&mut cfg, &cmd.key, &cmd.value)
-                            .and_then(|_| crate::config::save_config(&cfg))
-                    };
-                    let event = match result {
-                        Ok(_) => Event::Ok {
-                            message: format!("Set {} = {}", cmd.key, cmd.value),
-                        },
-                        Err(e) => Event::Error {
-                            message: format!("Failed to set {}: {}", cmd.key, e),
-                        },
-                    };
-                    // Reload model if model.selected changed
-                    if cmd.key == "model.selected" && matches!(event, Event::Ok { .. }) {
-                        let tm = transcription_manager.clone();
-                        let clients_clone = clients.clone();
-                        std::thread::spawn(move || {
-                            if let Err(e) = tm.ensure_model_loaded() {
-                                broadcast(
-                                    &clients_clone,
-                                    &Event::Error {
-                                        message: format!("Model reload failed: {}", e),
-                                    },
-                                );
-                            }
-                        });
-                    }
-                    let json = serde_json::to_string(&event).unwrap_or_default();
-                    let _ = tx.send(format!("{}\n", json));
+            "set" => return Some(self.set_config_value(&command.key, &command.value)),
+            "reload" => return Some(self.reload_config()),
+            "shutdown" => self.shut_down(),
+            unknown => self
+                .clients
+                .broadcast(&Event::error(format!("Unknown command: {}", unknown))),
+        }
+        None
+    }
+
+    fn set_config_value(&self, key: &str, value: &str) -> Event {
+        if key.is_empty() {
+            return Event::error("set requires \"key\" and \"value\" fields");
+        }
+        let result = crate::config::update_config(&self.config, |config| {
+            crate::config::set_config_key(config, key, value)?;
+            config.validate()
+        });
+        match result {
+            Ok(_) => {
+                if key == "model.selected" {
+                    self.preload_model();
+                }
+                Event::Ok {
+                    message: format!("Set {} = {}", key, value),
                 }
             }
-            "shutdown" => {
-                shutdown_flag.store(true, Ordering::Relaxed);
-                broadcast(&clients, &Event::Shutdown);
-                shutdown_notify.notify_one();
-                arm_forced_exit();
-                break;
-            }
-            unknown => {
-                broadcast(
-                    &clients,
-                    &Event::Error {
-                        message: format!("Unknown command: {}", unknown),
-                    },
-                );
-            }
+            Err(e) => Event::error(format!("Failed to set {}: {}", key, e)),
         }
     }
 
-    // Clean up this client from the broadcast list
-    clients.lock().unwrap().retain(|(id, _)| *id != client_id);
-}
-
-// ── Recording helpers ──────────────────────────────────────────────────────────
-
-fn do_start_recording(
-    clients: &Clients,
-    state: &Arc<Mutex<DaemonState>>,
-    recorder: &Arc<Mutex<Option<AudioRecorder>>>,
-    config: &Arc<Mutex<Config>>,
-) {
-    let current = state.lock().unwrap().clone();
-    if current != DaemonState::Idle {
-        broadcast(
-            clients,
-            &Event::Error {
-                message: "Already recording or transcribing".to_string(),
-            },
-        );
-        return;
-    }
-
-    let device_name = config.lock().unwrap().audio.device.clone();
-    let device = device_name.as_deref().and_then(find_device_by_name);
-
-    let mut rec = AudioRecorder::new().unwrap();
-
-    if let Err(e) = rec.open(device) {
-        broadcast(
-            clients,
-            &Event::Error {
-                message: format!("Failed to open microphone: {}", e),
-            },
-        );
-        return;
-    }
-
-    if let Err(e) = rec.start() {
-        broadcast(
-            clients,
-            &Event::Error {
-                message: format!("Failed to start recording: {}", e),
-            },
-        );
-        return;
-    }
-
-    *recorder.lock().unwrap() = Some(rec);
-    *state.lock().unwrap() = DaemonState::Recording;
-    crate::audio_toolkit::sound::play(crate::audio_toolkit::sound::Sound::RecordStart);
-    broadcast(
-        clients,
-        &Event::Recording {
-            state: "started".to_string(),
-        },
-    );
-    info!("Recording started");
-}
-
-fn do_stop_and_transcribe(
-    clients: &Clients,
-    state: &Arc<Mutex<DaemonState>>,
-    recorder: &Arc<Mutex<Option<AudioRecorder>>>,
-    transcription_manager: &Arc<TranscriptionManager>,
-    _config: &Arc<Mutex<Config>>,
-) {
-    let current = state.lock().unwrap().clone();
-    if current != DaemonState::Recording {
-        broadcast(
-            clients,
-            &Event::Error {
-                message: "Not currently recording".to_string(),
-            },
-        );
-        return;
-    }
-
-    let audio = {
-        let mut rec = recorder.lock().unwrap();
-        let audio = rec.as_ref().and_then(|r| r.stop().ok()).unwrap_or_default();
-        if let Some(ref mut r) = *rec {
-            let _ = r.close();
-        }
-        *rec = None;
-        audio
-    };
-
-    crate::audio_toolkit::sound::play(crate::audio_toolkit::sound::Sound::RecordStop);
-    broadcast(
-        clients,
-        &Event::Recording {
-            state: "stopped".to_string(),
-        },
-    );
-    *state.lock().unwrap() = DaemonState::Transcribing;
-    broadcast(clients, &Event::Transcribing);
-
-    let clients_clone = clients.clone();
-    let state_clone = state.clone();
-    let tm = transcription_manager.clone();
-
-    std::thread::spawn(move || {
-        match tm.transcribe(audio) {
-            Ok(text) => {
-                broadcast(&clients_clone, &Event::Transcription { text: text.clone() });
-                println!("{}", text);
-            }
-            Err(e) => {
-                broadcast(
-                    &clients_clone,
-                    &Event::Error {
-                        message: format!("Transcription failed: {}", e),
-                    },
-                );
-                error!("Transcription error: {}", e);
-            }
-        }
-        *state_clone.lock().unwrap() = DaemonState::Idle;
-    });
-}
-
-/// Stop recording, transcribe, and paste into the active window (used by hotkey).
-fn do_stop_transcribe_paste(
-    clients: &Clients,
-    state: &Arc<Mutex<DaemonState>>,
-    recorder: &Arc<Mutex<Option<AudioRecorder>>>,
-    transcription_manager: &Arc<TranscriptionManager>,
-    config: &Arc<Mutex<Config>>,
-) {
-    let current = state.lock().unwrap().clone();
-    if current != DaemonState::Recording {
-        return;
-    }
-
-    let audio = {
-        let mut rec = recorder.lock().unwrap();
-        let audio = rec.as_ref().and_then(|r| r.stop().ok()).unwrap_or_default();
-        if let Some(ref mut r) = *rec {
-            let _ = r.close();
-        }
-        *rec = None;
-        audio
-    };
-
-    crate::audio_toolkit::sound::play(crate::audio_toolkit::sound::Sound::RecordStop);
-    broadcast(
-        clients,
-        &Event::Recording {
-            state: "stopped".to_string(),
-        },
-    );
-
-    if audio.is_empty() {
-        info!("Hotkey: no audio captured");
-        *state.lock().unwrap() = DaemonState::Idle;
-        return;
-    }
-
-    *state.lock().unwrap() = DaemonState::Transcribing;
-    broadcast(clients, &Event::Transcribing);
-
-    let clients_clone = clients.clone();
-    let state_clone = state.clone();
-    let tm = transcription_manager.clone();
-    let config_clone = config.clone();
-
-    std::thread::spawn(move || {
-        let duration = audio.len() as f64 / 16000.0;
-        info!("Hotkey: transcribing ({:.1}s)...", duration);
-
-        match tm.transcribe(audio) {
-            Ok(text) if text.trim().is_empty() => {
-                info!("Hotkey: empty transcription");
-            }
-            Ok(text) => {
-                broadcast(&clients_clone, &Event::Transcription { text: text.clone() });
-                info!("Hotkey: [transcription] {}", text);
-
-                let trailing = config_clone.lock().unwrap().output.append_trailing_space;
-
-                std::thread::sleep(std::time::Duration::from_millis(200));
-
-                match crate::hotkey::paste_text(&text, trailing) {
-                    Ok(_) => info!("Hotkey: pasted"),
-                    Err(e) => error!("Hotkey: paste failed: {}", e),
+    /// Pick up changes another voicr process made to the config file.
+    fn reload_config(&self) -> Event {
+        match crate::config::load_config() {
+            Ok(mut fresh) => {
+                let model_changed = {
+                    let mut config = self.config.locked();
+                    fresh.cloud.session_override = config.cloud.session_override;
+                    let changed = fresh.model.selected != config.model.selected;
+                    *config = fresh;
+                    changed
+                };
+                if model_changed {
+                    self.preload_model();
+                }
+                Event::Ok {
+                    message: "Config reloaded".to_string(),
                 }
             }
+            Err(e) => Event::error(e.to_string()),
+        }
+    }
+
+    // ── State ─────────────────────────────────────────────────────────────────
+
+    pub fn state(&self) -> DaemonState {
+        self.take.locked().state
+    }
+
+    /// Load the configured model in the background, so that the next take does
+    /// not have to wait for it.
+    pub fn preload_model(&self) {
+        let transcriber = self.transcriber.clone();
+        let clients = self.clients.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = transcriber.ensure_model_loaded() {
+                error!("Failed to load model: {}", e);
+                clients.broadcast(&Event::error(format!("Model load failed: {}", e)));
+            }
+        });
+    }
+
+    fn shut_down(&self) {
+        self.clients.broadcast(&Event::Shutdown);
+        self.shutdown.notify_one();
+        arm_forced_exit();
+    }
+
+    // ── Recording ─────────────────────────────────────────────────────────────
+
+    /// Start a take, optionally with a model used for this take only.
+    fn start_recording(self: &Arc<Self>, model: Option<String>) {
+        let model = self.models.model_for_take(model.as_deref());
+
+        // Held until the microphone runs: a stop or cancel arriving meanwhile
+        // waits here instead of finding nothing to stop.
+        let mut microphone = self.microphone.locked();
+        let Some(id) = self.take.locked().begin(model.clone()) else {
+            self.clients
+                .broadcast(&Event::error("Already recording or transcribing"));
+            return;
+        };
+        if let Err(message) = microphone.start() {
+            self.take.locked().finish(id);
+            drop(microphone);
+            error!("{}", message);
+            self.clients.broadcast(&Event::Error { message });
+            return;
+        }
+        drop(microphone);
+
+        play(Sound::RecordStart);
+        self.clients.broadcast(&Event::recording("started"));
+        info!("Recording started");
+
+        // TinyASR detects the language itself, among the ones its model knows.
+        if !model.as_deref().is_some_and(|m| self.models.is_tiny_asr(m)) {
+            self.spawn_language_routing(id);
+        }
+
+        // Load the model while the user speaks. Costs nothing if it already is.
+        if let Some(model) = model {
+            let transcriber = self.transcriber.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = transcriber.load_model(&model) {
+                    warn!("Failed to preload {}: {}", model, e);
+                }
+            });
+        }
+    }
+
+    fn cancel_recording(&self) {
+        let mut microphone = self.microphone.locked();
+        let cancelled = self.take.locked().end();
+        if let Some((id, _)) = cancelled {
+            let _ = microphone.stop();
+            self.take.locked().finish(id);
+            self.clients.broadcast(&Event::recording("cancelled"));
+        }
+    }
+
+    /// End the take, then transcribe it in the background.
+    fn stop_recording(self: &Arc<Self>, delivery: Delivery) {
+        let Some((id, model)) = self.take.locked().end() else {
+            // Releasing the hotkey after a failed start is not an error.
+            if delivery == Delivery::Report {
+                self.clients
+                    .broadcast(&Event::error("Not currently recording"));
+            }
+            return;
+        };
+        // The stream stays open, so the next take starts instantly.
+        let audio = self.microphone.locked().stop();
+        play(Sound::RecordStop);
+        self.clients.broadcast(&Event::recording("stopped"));
+
+        let audio = match audio {
+            Ok(audio) => audio,
+            Err(message) => {
+                self.take.locked().finish(id);
+                error!("{}", message);
+                self.clients.broadcast(&Event::Error { message });
+                return;
+            }
+        };
+        if audio.is_empty() && delivery == Delivery::Paste {
+            info!("No audio captured");
+            self.take.locked().finish(id);
+            return;
+        }
+
+        self.clients.broadcast(&Event::Transcribing);
+        let daemon = self.clone();
+        std::thread::spawn(move || {
+            let _finish = FinishOnDrop(&daemon, id);
+            daemon.transcribe_and_deliver(audio, model, delivery);
+        });
+    }
+
+    fn transcribe_and_deliver(&self, audio: Vec<f32>, model: Option<String>, delivery: Delivery) {
+        info!("Transcribing {:.1}s of audio", audio.len() as f64 / 16000.0);
+        let text = match self.transcriber.transcribe_with_model(audio, model) {
+            Ok(text) => text,
             Err(e) => {
-                broadcast(
-                    &clients_clone,
-                    &Event::Error {
-                        message: format!("Transcription failed: {}", e),
-                    },
-                );
-                error!("Hotkey: transcription error: {}", e);
+                error!("Transcription failed: {:#}", e);
+                self.clients
+                    .broadcast(&Event::error(format!("Transcription failed: {}", e)));
+                return;
+            }
+        };
+        if text.trim().is_empty() && delivery == Delivery::Paste {
+            info!("Nothing was recognized");
+            return;
+        }
+        self.clients
+            .broadcast(&Event::Transcription { text: text.clone() });
+
+        let output = self.config.locked().output.clone();
+        match crate::output::deliver(&output, &text) {
+            Ok(true) => {}
+            // The background daemon has no stdout, so this reaches a terminal
+            // or a pipe, never the log.
+            Ok(false) if delivery == Delivery::Report => println!("{}", text),
+            Ok(false) => match crate::hotkey::paste_text(&text, output.append_trailing_space) {
+                Ok(()) => info!("Pasted"),
+                Err(e) => error!("Paste failed: {}", e),
+            },
+            Err(e) => {
+                error!("Could not deliver the transcript: {:#}", e);
+                self.clients.broadcast(&Event::error(format!("{:#}", e)));
             }
         }
-        *state_clone.lock().unwrap() = DaemonState::Idle;
-    });
+    }
+
+    // ── Automatic language routing ────────────────────────────────────────────
+
+    /// Watch the take in progress and switch it to the IndicConformer model of
+    /// the language being spoken, if auto-routing is on and usable.
+    fn spawn_language_routing(self: &Arc<Self>, id: u64) {
+        let enabled = {
+            let config = self.config.locked();
+            config.transcription.auto_route && !config.cloud.active()
+        };
+        let detector_ready = self.models.get_lid_model().is_some_and(|m| m.is_downloaded);
+        if !enabled || !detector_ready || !self.models.has_downloaded_indic_model() {
+            return;
+        }
+        let daemon = self.clone();
+        let _ = std::thread::Builder::new()
+            .name("lid-route".into())
+            .spawn(move || {
+                if let Err(e) = daemon.route_language(id) {
+                    warn!("Language detection failed: {}", e);
+                }
+            });
+    }
+
+    /// Up to three attempts from about 1.5 s of speech on. A confident match
+    /// switches the model while the recording continues, so the model load is
+    /// hidden behind the rest of the utterance. Low confidence changes nothing.
+    fn route_language(&self, id: u64) -> Result<()> {
+        const MIN_SAMPLES: usize = 24_000;
+        let model_dir = self.models.get_model_path(LID_MODEL_ID)?;
+
+        let mut attempts = 0;
+        while attempts < 3 {
+            std::thread::sleep(Duration::from_millis(350));
+            {
+                let take = self.take.locked();
+                if take.id != id || take.state != DaemonState::Recording {
+                    return Ok(());
+                }
+            }
+            let audio = self.microphone.locked().snapshot().unwrap_or_default();
+            if audio.len() < MIN_SAMPLES {
+                continue;
+            }
+            attempts += 1;
+
+            let scores = {
+                let mut detector = self.language_detector.locked();
+                if !detector.is_loaded() {
+                    detector.load_model(&model_dir)?;
+                    info!("Language detector loaded");
+                }
+                detector.detect(&audio)?
+            };
+            let Some((code, probability)) = scores.first() else {
+                return Ok(());
+            };
+            info!("LID: {} ({:.0}%)", code, probability * 100.0);
+
+            let threshold = self.config.locked().transcription.lid_threshold;
+            if *probability < threshold.clamp(0.0, 1.0) {
+                continue;
+            }
+            let model = format!("indicconformer-120m-{}", code);
+            let is_downloaded = self
+                .models
+                .get_model_info(&model)
+                .is_some_and(|m| m.is_downloaded);
+            // Too late once the key is released: that take already has its model.
+            if is_downloaded && self.take.locked().set_model(id, &model) {
+                info!("LID: using {} for this take", model);
+                self.transcriber.load_model(&model)?;
+            }
+            return Ok(());
+        }
+        Ok(())
+    }
 }
 
-fn find_device_by_name(name: &str) -> Option<cpal::Device> {
-    use crate::audio_toolkit::list_input_devices;
-    list_input_devices()
-        .ok()?
-        .into_iter()
-        .find(|d| d.name == name)
-        .map(|d| d.device)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idle() -> Take {
+        Take {
+            state: DaemonState::Idle,
+            id: 0,
+            model: None,
+        }
+    }
+
+    #[test]
+    fn a_take_can_only_be_started_and_stopped_once() {
+        let mut take = idle();
+        assert!(take.end().is_none());
+        let id = take.begin(None).unwrap();
+        assert!(take.begin(None).is_none());
+        assert!(take.set_model(id, "m"));
+        assert_eq!(take.end(), Some((id, Some("m".to_string()))));
+        assert!(take.end().is_none());
+        assert!(take.begin(None).is_none(), "still transcribing");
+        take.finish(id);
+        assert!(take.state == DaemonState::Idle);
+    }
+
+    #[test]
+    fn late_language_detection_does_not_touch_other_takes() {
+        let mut take = idle();
+        let first = take.begin(None).unwrap();
+        take.end();
+        assert!(!take.set_model(first, "late"));
+        take.finish(first);
+
+        let second = take.begin(None).unwrap();
+        assert!(!take.set_model(first, "late"));
+        take.finish(first);
+        assert!(take.state == DaemonState::Recording);
+        assert_eq!(take.end(), Some((second, None)));
+    }
+
+    #[test]
+    fn clients_that_do_not_read_are_dropped() {
+        let clients = Clients::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        clients.add(tx);
+        for _ in 0..3 {
+            clients.broadcast(&Event::Transcribing);
+        }
+        assert!(clients.0.locked().is_empty());
+        assert_eq!(rx.try_recv().unwrap(), "{\"type\":\"transcribing\"}\n");
+    }
 }

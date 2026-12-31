@@ -1,2 +1,60 @@
+# Build artifacts (Cargo.lock is committed on purpose)
 /target
+**/*.rs.bk
+*.pdb
+/voicr-linux-*
+/voicr-macos-*
+/voicr-windows-*
+/SHA256SUMS
+
+# Test caches, coverage and reports
+/coverage/
+/test-results/
+/.nextest/
+*.profraw
+*.profdata
+lcov.info
+tarpaulin-report.*
+cobertura.xml
+*.snap.new
+*.pending-snap
+
+# Temporary scripts and files
+/tmp/
+/scratch/
+/scripts/tmp/
+*.tmp
+*.bak
+*.orig
+*.rej
+*.log
+
+# Local environments and secrets
+.env
+.env.*
+!.env.example
+.envrc
+.direnv/
+*.pem
+*.key
+
+# voicr data from development runs: may hold API keys, recordings, transcripts
+/config.toml
+/ui_token
+/history.db*
+/recordings/
+/models/
+
+# Editors, agents and operating systems
+.vscode/
+.idea/
+*.swp
+*~
 .antigravitycli/
+.impeccable/
+.claude/settings.local.json
+.claude/worktrees/
+CLAUDE.local.md
+.DS_Store
+Thumbs.db
+desktop.ini

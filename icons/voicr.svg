@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="voicr">
+  <!-- voicr icon: a V drawn from the bars of a sound wave. 48 px and larger. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1B2230"/>
+      <stop offset="1" stop-color="#090B10"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="mark" gradientUnits="userSpaceOnUse" x1="0" y1="226" x2="0" y2="826">
+      <stop offset="0" stop-color="#5CFFC4"/>
+      <stop offset="1" stop-color="#00D98A"/>
+    </linearGradient>
+  </defs>
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#tile)"/>
+  <rect x="36" y="36" width="952" height="952" rx="220" fill="none" stroke="url(#edge)" stroke-width="8"/>
+  <g fill="url(#mark)">
+    <rect x="171" y="226" width="98" height="334" rx="49"/>
+    <rect x="317" y="390" width="98" height="316" rx="49"/>
+    <rect x="463" y="558" width="98" height="268" rx="49"/>
+    <rect x="609" y="390" width="98" height="316" rx="49"/>
+    <rect x="755" y="226" width="98" height="334" rx="49"/>
+  </g>
+</svg>

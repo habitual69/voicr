@@ -1,16 +1,17 @@
 //! First-run auto-setup: downloads the default model and installs OS-level
 //! dependencies (wtype on Wayland, input-group membership for evdev).
 
+use crate::config::{update_config, Config};
+use crate::managers::model::{DownloadProgress, ModelManager};
+use crate::sync::LockExt;
 use anyhow::Result;
+use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_MODEL: &str = "parakeet-tdt-0.6b-v3";
 
 /// Run all setup steps. Called before the hotkey loop starts.
-pub async fn ensure_ready(
-    config: &mut crate::config::Config,
-    model_manager: &crate::managers::model::ModelManager,
-) -> Result<()> {
-    ensure_default_model(config, model_manager).await?;
+pub async fn ensure_ready(config: &Arc<Mutex<Config>>, model_manager: &ModelManager) -> Result<()> {
+    ensure_selected_model(config, model_manager).await?;
 
     #[cfg(target_os = "linux")]
     ensure_linux_setup();
@@ -21,11 +22,10 @@ pub async fn ensure_ready(
     Ok(())
 }
 
-pub async fn run_interactive_setup(
-    config_arc: std::sync::Arc<std::sync::Mutex<crate::config::Config>>,
-) -> Result<()> {
+pub async fn run_interactive_setup(shared: Arc<Mutex<Config>>) -> Result<()> {
     use std::io::Write;
-    let mut config = config_arc.lock().unwrap().clone();
+    // Answers are collected here and saved together at the end.
+    let mut config = shared.locked().clone();
 
     println!("--- Voicr Interactive Setup ---");
     print!("Use Cloud Mode (Groq API) instead of local models? (y/N): ");
@@ -35,6 +35,7 @@ pub async fn run_interactive_setup(
 
     if input.trim().eq_ignore_ascii_case("y") {
         config.cloud.enabled = true;
+        config.cloud.provider = crate::config::CloudProvider::Groq;
         print!("Enter Groq API Key: ");
         std::io::stdout().flush()?;
         let mut key = String::new();
@@ -70,17 +71,15 @@ pub async fn run_interactive_setup(
         println!("Local mode selected. Local models will be used.");
     }
 
-    crate::config::save_config(&config)?;
-    *config_arc.lock().unwrap() = config;
+    let cloud = config.cloud;
+    update_config(&shared, |config| {
+        config.cloud = cloud;
+        Ok(())
+    })?;
 
-    let mm = crate::managers::model::ModelManager::new(
-        crate::paths::models_dir()?,
-        config_arc.clone(),
-        None,
-    )?;
-
-    // Also run the normal ensure_ready steps (linux uinput, macos access)
-    ensure_ready(&mut config_arc.lock().unwrap(), &mm).await?;
+    let models = ModelManager::new(crate::paths::models_dir()?, shared.clone(), None)?;
+    ensure_ready(&shared, &models).await?;
+    crate::client::notify_config_changed().await;
 
     println!("Setup complete!");
     Ok(())
@@ -88,74 +87,72 @@ pub async fn run_interactive_setup(
 
 // ── Model ─────────────────────────────────────────────────────────────────────
 
-async fn ensure_default_model(
-    config: &mut crate::config::Config,
-    model_manager: &crate::managers::model::ModelManager,
+/// Make sure the selected model is installed. Selects the default one first if
+/// nothing is selected yet.
+async fn ensure_selected_model(
+    config: &Arc<Mutex<Config>>,
+    model_manager: &ModelManager,
 ) -> Result<()> {
-    if config.cloud.enabled {
+    if config.locked().cloud.active() {
         return Ok(());
     }
 
-    // Set selected model if none configured
-    if config.model.selected.is_empty() {
-        config.model.selected = DEFAULT_MODEL.to_string();
-        crate::config::save_config(config)?;
+    let mut selected = config.locked().model.selected.clone();
+    if selected.is_empty() {
+        model_manager.set_active_model(DEFAULT_MODEL)?;
+        selected = DEFAULT_MODEL.to_string();
     }
 
-    let info = match model_manager.get_model_info(DEFAULT_MODEL) {
-        Some(i) => i,
-        None => return Ok(()), // unknown model id — skip
+    let Some(info) = model_manager.get_model_info(&selected) else {
+        anyhow::bail!(
+            "The selected model '{}' does not exist. Choose one with: voicr model set <id>",
+            selected
+        );
     };
-
     if info.is_downloaded {
         eprintln!("Model: {} (ready)", info.name);
         return Ok(());
     }
 
     eprintln!(
-        "Downloading default model: {} ({} MB) — first run only...",
+        "Downloading model: {} ({} MB) — first run only...",
         info.name, info.size_mb
     );
+    // A second manager, because the progress callback is set at construction.
+    let downloader = ModelManager::new(
+        crate::paths::models_dir()?,
+        config.clone(),
+        Some(progress_printer()),
+    )?;
+    downloader.download_model(&selected).await?;
+    eprintln!("\nModel downloaded");
 
-    // Show a progress line that updates in place
-    let last_pct = std::sync::Arc::new(std::sync::Mutex::new(0u64));
-    let last_pct2 = last_pct.clone();
-    let progress_cb: std::sync::Arc<
-        dyn Fn(crate::managers::model::DownloadProgress) + Send + Sync,
-    > = std::sync::Arc::new(move |p: crate::managers::model::DownloadProgress| {
-        let pct = p.percentage as u64;
-        let mut last = last_pct2.lock().unwrap();
-        if pct >= *last + 5 || pct == 100 {
+    model_manager.update_download_status();
+    Ok(())
+}
+
+/// Shows download progress on a terminal line that updates in place.
+pub fn progress_printer() -> Arc<dyn Fn(DownloadProgress) + Send + Sync> {
+    let last = Mutex::new(None);
+    Arc::new(move |p: DownloadProgress| {
+        let step = (p.percentage / 5.0) as u64;
+        let mut last = last.locked();
+        if *last != Some(step) {
+            *last = Some(step);
             eprint!(
                 "\r  {:.0}%  ({:.1} / {:.1} MB)   ",
                 p.percentage,
                 p.downloaded as f64 / 1_048_576.0,
                 p.total as f64 / 1_048_576.0,
             );
-            *last = pct;
         }
-    });
-
-    // Rebuild model manager with progress callback so the download shows progress
-    let models_dir = crate::paths::models_dir()?;
-    let config_arc = std::sync::Arc::new(std::sync::Mutex::new(config.clone()));
-    let mm_with_progress =
-        crate::managers::model::ModelManager::new(models_dir, config_arc, Some(progress_cb))?;
-    mm_with_progress.download_model(DEFAULT_MODEL).await?;
-    eprintln!("\nModel downloaded");
-
-    // Refresh the original model manager's in-memory cache so load_model
-    // sees is_downloaded = true without requiring a restart.
-    model_manager.update_download_status()?;
-    Ok(())
+    })
 }
 
 // ── Linux setup ───────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
 fn ensure_linux_setup() {
-    let _is_wayland = std::env::var("WAYLAND_DISPLAY").is_ok();
-
     // ydotool injects keystrokes via /dev/uinput — works on all compositors
     // (GNOME doesn't support virtual keyboard protocol that wtype needs)
     if !cmd_exists("ydotool") {
@@ -197,11 +194,18 @@ fn ensure_linux_setup() {
     }
 }
 
+/// Run as root: hand /dev/uinput to the `input` group now, and install a udev
+/// rule so that it stays that way after a reboot. A fixed text without any
+/// outside input: nothing another user controls may end up in a root shell.
+#[cfg(target_os = "linux")]
+const UINPUT_SETUP: &str = r#"
+printf '%s\n' 'KERNEL=="uinput", GROUP="input", MODE="0660"' > /etc/udev/rules.d/99-voicr-uinput.rules &&
+udevadm control --reload-rules
+chgrp input /dev/uinput && chmod 0660 /dev/uinput
+"#;
+
 /// Ensure /dev/uinput is accessible to the `input` group.
 /// Ubuntu sets /dev/uinput as root:root 0600 by default.
-/// We fix this two ways:
-///   1. Immediately: chmod 0660 + chgrp input (via pkexec) — takes effect NOW
-///   2. Persistently: write a udev rule so it survives reboots
 #[cfg(target_os = "linux")]
 fn ensure_uinput_group_access() {
     if !std::path::Path::new("/dev/uinput").exists() {
@@ -218,42 +222,14 @@ fn ensure_uinput_group_access() {
 
     eprintln!("Granting input group access to /dev/uinput (one-time setup)...");
 
-    // Step 1: Fix permissions RIGHT NOW via pkexec (survives until reboot)
-    let chmod_ok = std::process::Command::new("pkexec")
-        .args([
-            "sh",
-            "-c",
-            "chmod 0660 /dev/uinput && chgrp input /dev/uinput",
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-        || std::process::Command::new("sudo")
-            .args([
-                "-n",
-                "sh",
-                "-c",
-                "chmod 0660 /dev/uinput && chgrp input /dev/uinput",
-            ])
+    let run_as_root = |program: &str, args: &[&str]| {
+        std::process::Command::new(program)
+            .args(args)
+            .args(["sh", "-c", UINPUT_SETUP])
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-    // Step 2: Write udev rule for persistence across reboots
-    let rule_path = "/etc/udev/rules.d/99-voicr-uinput.rules";
-    if !std::path::Path::new(rule_path).exists() {
-        let rule = "KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\"\n";
-        let tmp = "/tmp/voicr-uinput.rules";
-        if std::fs::write(tmp, rule).is_ok() {
-            let _ = std::process::Command::new("pkexec")
-                .args([
-                    "sh",
-                    "-c",
-                    &format!("cp {} {} && udevadm control --reload-rules", tmp, rule_path),
-                ])
-                .status();
-        }
-    }
+            .is_ok_and(|s| s.success())
+    };
+    let chmod_ok = run_as_root("pkexec", &[]) || run_as_root("sudo", &["-n"]);
 
     if chmod_ok {
         eprintln!("/dev/uinput accessible (input group)");
@@ -318,23 +294,12 @@ fn reexec_with_input_group() {
             return;
         }
     };
-    // Rebuild the original command line with shell-safe quoting.
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = if args.is_empty() {
-        exe.clone()
-    } else {
-        let quoted_args: Vec<String> = args
-            .iter()
-            .map(|a| {
-                if a.contains(' ') || a.contains('\'') || a.contains('"') {
-                    format!("'{}'", a.replace('\'', "'\\''"))
-                } else {
-                    a.clone()
-                }
-            })
-            .collect();
-        format!("{} {}", exe, quoted_args.join(" "))
-    };
+    // `sg` takes a shell command line, so quote every part of it.
+    let cmd = std::iter::once(exe)
+        .chain(std::env::args().skip(1))
+        .map(|part| format!("'{}'", part.replace('\'', r"'\''")))
+        .collect::<Vec<_>>()
+        .join(" ");
 
     let status = std::process::Command::new("sg")
         .args(["input", "-c", &cmd])
@@ -371,7 +336,7 @@ fn try_add_to_input_group() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn cmd_exists(name: &str) -> bool {
     std::process::Command::new("which")
         .arg(name)
@@ -382,7 +347,7 @@ pub fn cmd_exists(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn try_install(pkg: &str) -> bool {
     // Try pkexec apt-get (graphical auth, works on GNOME/KDE)
     if std::process::Command::new("pkexec")
