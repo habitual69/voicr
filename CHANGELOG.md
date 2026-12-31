@@ -1,4 +1,16 @@
-## Unreleased
+## What's New in v0.5.0
+
+### Added
+- TinyASR models: 38 downloads of 36–46 MB for about 70 languages, fast on a CPU and light on memory. Models with several languages detect which one is spoken, or follow `transcription.language`. Parakeet V3 stays the default.
+- A new app icon: a V drawn from sound-wave bars. The Windows program icon now has every size from 16 to 256 px, and the tray icon shows the same mark.
+- Windows: the floating badge is now five small animated dots that turn into a moving wave of colour while you speak.
+- Web UI: more languages in the Language list.
+- One-line install and update commands for Windows, Linux and macOS.
+- A new README with screenshots of the settings page.
+
+### Faster
+- Windows: text is pasted as soon as the hotkey is released, instead of after a fixed 0.28 s.
+- The language detector no longer runs for takes that use a TinyASR model, which detects the language itself.
 
 ### Behaviour changes
 - `output.method` now applies everywhere. With `clipboard` or `file`, hotkey takes are copied or written to the file **instead of** being pasted. The default, `stdout`, still pastes them.
