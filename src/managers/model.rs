@@ -23,14 +23,15 @@ pub enum EngineType {
     SenseVoice,
     GigaAM,
     IndicConformer,
+    TinyAsr,
     /// Utility model: VoxLingua107 language detector, not usable as a transcriber.
     LanguageId,
 }
 
-/// Hidden utility model used by auto language routing.
 /// The error of a download that was stopped with `cancel_download`.
 pub const CANCELLED: &str = "Download cancelled";
 
+/// Hidden utility model used by auto language routing.
 pub const LID_MODEL_ID: &str = "voxlingua107-lid";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -536,6 +537,10 @@ impl ModelManager {
         insert_indic_conformer(&mut available_models, "te", "Telugu");
         insert_indic_conformer(&mut available_models, "ur", "Urdu");
 
+        for (pack, size_mb, languages) in TINY_ASR_PACKS {
+            insert_tiny_asr(&mut available_models, pack, *size_mb, languages);
+        }
+
         // Language detector used by auto-routing. Hidden from the transcription
         // model gallery but downloadable from the Transcription settings card.
         insert_language_detector(&mut available_models);
@@ -584,6 +589,13 @@ impl ModelManager {
         models
             .values()
             .any(|m| m.engine_type == EngineType::IndicConformer && m.is_downloaded)
+    }
+
+    pub fn is_tiny_asr(&self, model_id: &str) -> bool {
+        self.available_models
+            .locked()
+            .get(model_id)
+            .is_some_and(|m| m.engine_type == EngineType::TinyAsr)
     }
 
     pub fn get_model_info(&self, model_id: &str) -> Option<ModelInfo> {
@@ -1202,6 +1214,86 @@ fn insert_indic_conformer(
             supports_translation: false,
             is_recommended: false,
             supported_languages: vec![language_code.to_string()],
+            is_custom: false,
+        },
+    );
+}
+
+/// Name, download size in MB (with the speech and language detectors every pack
+/// needs), and languages as code and name.
+type TinyAsrPack = (&'static str, u64, &'static [(&'static str, &'static str)]);
+
+/// The TinyASR language packs.
+#[rustfmt::skip]
+const TINY_ASR_PACKS: &[TinyAsrPack] = &[
+    ("am", 43, &[("am", "Amharic")]),
+    ("ar", 37, &[("ar", "Arabic")]),
+    ("be", 43, &[("be", "Belarusian")]),
+    ("bg-sr-hr-bs-sl-mk", 43, &[("bg", "Bulgarian"), ("sr", "Serbian"), ("hr", "Croatian"), ("bs", "Bosnian"), ("sl", "Slovenian"), ("mk", "Macedonian")]),
+    ("bn", 42, &[("bn", "Bengali")]),
+    ("el", 42, &[("el", "Greek")]),
+    ("en-es-it-pt", 38, &[("en", "English"), ("es", "Spanish"), ("it", "Italian"), ("pt", "Portuguese")]),
+    ("en-fa", 36, &[("en", "English"), ("fa", "Persian")]),
+    ("en-km", 36, &[("en", "English"), ("km", "Khmer")]),
+    ("en-ru-uk", 39, &[("en", "English"), ("ru", "Russian"), ("uk", "Ukrainian")]),
+    ("fa", 42, &[("fa", "Persian")]),
+    ("fr-de", 38, &[("fr", "French"), ("de", "German")]),
+    ("gu-bn-pa-si-or-as", 44, &[("gu", "Gujarati"), ("bn", "Bengali"), ("pa", "Punjabi"), ("si", "Sinhala"), ("or", "Odia"), ("as", "Assamese")]),
+    ("he", 44, &[("he", "Hebrew")]),
+    ("hi-mr-ur", 38, &[("hi", "Hindi"), ("mr", "Marathi"), ("ur", "Urdu")]),
+    ("hu-fi-et", 44, &[("hu", "Hungarian"), ("fi", "Finnish"), ("et", "Estonian")]),
+    ("id-ms", 37, &[("id", "Indonesian"), ("ms", "Malay")]),
+    ("ja", 45, &[("ja", "Japanese")]),
+    ("ka-hy", 43, &[("ka", "Georgian"), ("hy", "Armenian")]),
+    ("kk-ky", 44, &[("kk", "Kazakh"), ("ky", "Kyrgyz")]),
+    ("ko", 44, &[("ko", "Korean")]),
+    ("ku", 43, &[("ku", "Kurdish")]),
+    ("lt-lv", 43, &[("lt", "Lithuanian"), ("lv", "Latvian")]),
+    ("mn", 43, &[("mn", "Mongolian")]),
+    ("my", 42, &[("my", "Burmese")]),
+    ("nl-sv-no-da-is-af", 44, &[("nl", "Dutch"), ("sv", "Swedish"), ("no", "Norwegian"), ("da", "Danish"), ("is", "Icelandic"), ("af", "Afrikaans")]),
+    ("pl-cs-sk", 38, &[("pl", "Polish"), ("cs", "Czech"), ("sk", "Slovak")]),
+    ("ro-sq", 43, &[("ro", "Romanian"), ("sq", "Albanian")]),
+    ("ta-te-kn-ml", 45, &[("ta", "Tamil"), ("te", "Telugu"), ("kn", "Kannada"), ("ml", "Malayalam")]),
+    ("tg", 43, &[("tg", "Tajik")]),
+    ("th-lo", 43, &[("th", "Thai"), ("lo", "Lao")]),
+    ("tk", 43, &[("tk", "Turkmen")]),
+    ("tr-az", 37, &[("tr", "Turkish"), ("az", "Azerbaijani")]),
+    ("tt-ba", 44, &[("tt", "Tatar"), ("ba", "Bashkir")]),
+    ("uz", 40, &[("en", "English"), ("uz", "Uzbek")]),
+    ("vi", 43, &[("vi", "Vietnamese")]),
+    ("yue", 46, &[("yue", "Cantonese")]),
+    ("zh", 43, &[("zh", "Chinese")]),
+];
+
+/// Insert one of the TinyASR language packs.
+fn insert_tiny_asr(
+    models: &mut HashMap<String, ModelInfo>,
+    pack: &str,
+    size_mb: u64,
+    languages: &[(&str, &str)],
+) {
+    let id = format!("tinyasr-{pack}");
+    let codes: Vec<&str> = languages.iter().map(|(code, _)| *code).collect();
+    let names: Vec<&str> = languages.iter().map(|(_, name)| *name).collect();
+    models.insert(
+        id.clone(),
+        ModelInfo {
+            id: id.clone(),
+            name: format!("TinyASR ({})", codes.join("/").to_uppercase()),
+            description: format!("{}. Light and fast, CPU-only.", names.join(", ")),
+            filename: id,
+            url: Some(format!("hf-tzf:{}/{pack}.tzf.gz", model_files::TINYASR_URL)),
+            size_mb,
+            is_downloaded: false,
+            is_downloading: false,
+            is_directory: true,
+            engine_type: EngineType::TinyAsr,
+            accuracy_score: 0.75,
+            speed_score: 0.90,
+            supports_translation: false,
+            is_recommended: false,
+            supported_languages: codes.iter().map(|code| code.to_string()).collect(),
             is_custom: false,
         },
     );

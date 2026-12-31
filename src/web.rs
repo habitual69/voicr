@@ -223,6 +223,7 @@ impl WebUi {
                         serde_json::json!({
                             "id": m.id,
                             "name": m.name,
+                            "description": m.description,
                             "size_mb": m.size_mb,
                             "is_downloaded": m.is_downloaded,
                             "is_downloading": m.is_downloading,

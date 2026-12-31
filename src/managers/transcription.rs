@@ -3,10 +3,11 @@ use crate::config::{Config, ModelUnloadTimeout};
 use crate::managers::history::HistoryManager;
 use crate::managers::indic_conformer::IndicConformerEngine;
 use crate::managers::model::{EngineType, ModelManager};
+use crate::managers::tiny_asr::TinyAsrEngine;
 #[cfg(all(feature = "whisper-cpu", not(feature = "whisper")))]
 use crate::managers::whisper_cpu::WhisperCpuEngine;
 use crate::sync::LockExt;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use log::{debug, error, info, warn};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -68,6 +69,7 @@ enum LoadedEngine {
     SenseVoice(SenseVoiceEngine),
     GigaAM(GigaAMEngine),
     IndicConformer(IndicConformerEngine),
+    TinyAsr(TinyAsrEngine),
 }
 
 // ── Worker protocol ───────────────────────────────────────────────────────────
@@ -473,6 +475,13 @@ impl WorkerState {
                 engine.load_model(&model_path)?;
                 LoadedEngine::IndicConformer(engine)
             }
+            EngineType::TinyAsr => {
+                let mut engine = TinyAsrEngine::new();
+                engine
+                    .load_model(&model_path)
+                    .with_context(|| format!("Failed to load {}", model_info.name))?;
+                LoadedEngine::TinyAsr(engine)
+            }
             EngineType::LanguageId => {
                 anyhow::bail!(
                     "{} is a language detector and cannot transcribe audio",
@@ -757,6 +766,9 @@ impl WorkerState {
             LoadedEngine::IndicConformer(engine) => engine
                 .transcribe(audio)
                 .map_err(|e| anyhow::anyhow!("IndicConformer transcription failed: {}", e)),
+            LoadedEngine::TinyAsr(engine) => engine
+                .transcribe(&audio, &cfg.transcription.language)
+                .context("TinyASR transcription failed"),
         }
     }
 
@@ -794,6 +806,7 @@ fn unload_engine(engine: &mut LoadedEngine) {
         LoadedEngine::SenseVoice(engine) => engine.unload_model(),
         LoadedEngine::GigaAM(engine) => engine.unload_model(),
         LoadedEngine::IndicConformer(engine) => engine.unload_model(),
+        LoadedEngine::TinyAsr(engine) => engine.unload_model(),
     };
 }
 
